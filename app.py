@@ -1,0 +1,178 @@
+"""Local read-only web interface for Coinbase product prices."""
+
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+
+import assistant
+import cache
+import market
+import chatgpt_auth
+import conversations
+import prompt_settings
+import watchlist
+import kraken
+import view_settings
+
+ROOT = Path(__file__).resolve().parent
+ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
+          "/style.css": ("style.css", "text/css; charset=utf-8"),
+          "/chart.css": ("chart.css", "text/css; charset=utf-8"),
+          "/chat.css": ("chat.css", "text/css; charset=utf-8"),
+          "/overlay.css": ("overlay.css", "text/css; charset=utf-8"),
+          "/vendor/marked.umd.js": ("vendor/marked.umd.js", "text/javascript; charset=utf-8"),
+          "/vendor/purify.min.js": ("vendor/purify.min.js", "text/javascript; charset=utf-8"),
+          "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
+          "/watchlist.js": ("watchlist.js", "text/javascript; charset=utf-8"),
+          "/app.js": ("app.js", "text/javascript; charset=utf-8")}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def send_body(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json_response(self, status, data):
+        self.send_body(status, "application/json; charset=utf-8", json.dumps(data).encode())
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path in ASSETS:
+            filename, content_type = ASSETS[url.path]
+            self.send_body(200, content_type, (ROOT / "static" / filename).read_bytes())
+            return
+        if url.path == '/api/watchlist':
+            self.json_response(200, {'watchlist': watchlist.get_watchlist()})
+            return
+        if url.path not in ("/api/product", "/api/history"):
+            self.json_response(404, {"error": "Not found"})
+            return
+        params = parse_qs(url.query)
+        product = params.get("product", [""])[0]
+        try:
+            if url.path == "/api/product":
+                data = kraken.product_data(product)
+            else:
+                window = params.get("window", ["24h"])[0]
+                data = kraken.history_data(product, window)
+            self.json_response(200, data)
+        except HTTPError as error:
+            status = 404 if error.code == 404 else 502
+            message = "Product not found on Kraken." if status == 404 else "Kraken could not complete the request."
+            self.json_response(status, {"error": message})
+        except ValueError as error:
+            self.json_response(400, {"error": str(error)})
+        except (URLError, TimeoutError, OSError):
+            self.json_response(502, {"error": "Could not reach Kraken. Please try again."})
+
+    def do_POST(self):
+        if self.path not in ("/api/chat", "/api/chatgpt", "/api/conversations", "/api/prompt", "/api/view-settings"):
+            self.json_response(404, {"error": "Not found"})
+            return
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin", "")
+        if host not in (f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}") or origin != f"http://{host}":
+            self.json_response(403, {"error": "Request must come from the local app."})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.json_response(415, {"error": "Expected JSON."})
+            return
+        user_message_saved = False
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 240000:
+                raise ValueError("Chat request is too large or empty.")
+            body = json.loads(self.rfile.read(length))
+            if self.path == '/api/view-settings':
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid request')
+                if body.get('action') == 'get' and set(body) == {'action'}:
+                    settings = view_settings.get()
+                elif body.get('action') == 'save' and set(body) == {'action', 'product', 'window'}:
+                    settings = view_settings.save(body['product'], body['window'])
+                elif body.get('action') == 'get_model' and set(body) == {'action'}:
+                    settings = {'model': view_settings.get_model()}
+                elif body.get('action') == 'save_model' and set(body) == {'action', 'model'}:
+                    settings = {'model': view_settings.save_model(body['model'])}
+                else:
+                    raise ValueError('Invalid request')
+                self.json_response(200, settings)
+                return
+            if self.path == '/api/prompt':
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid request')
+                if body.get('action') == 'get' and set(body) == {'action'}:
+                    prompt = prompt_settings.get_prompt()
+                elif body.get('action') == 'save' and set(body) == {'action', 'prompt'}:
+                    prompt = prompt_settings.save_prompt(body['prompt'])
+                elif body.get('action') == 'reset' and set(body) == {'action'}:
+                    prompt = prompt_settings.reset_prompt()
+                else:
+                    raise ValueError('Invalid request')
+                self.json_response(200, {'prompt': prompt})
+                return
+            if self.path == '/api/conversations':
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid request')
+                if body.get('action') == 'list' and set(body) == {'action'}:
+                    self.json_response(200, {'conversations': conversations.list_conversations()})
+                elif body.get('action') == 'load' and set(body) == {'action', 'id'}:
+                    self.json_response(200, {'messages': conversations.load(body['id'])})
+                else:
+                    raise ValueError('Invalid request')
+                return
+            if self.path == "/api/chatgpt":
+                if not isinstance(body, dict) or set(body) != {'action'}:
+                    raise ValueError('Invalid request')
+                if body['action'] == 'status':
+                    result = chatgpt_auth.status()
+                elif body['action'] == 'start':
+                    result = {'url': chatgpt_auth.start()}
+                elif body['action'] == 'models':
+                    result = {'models': chatgpt_auth.models()}
+                elif body['action'] == 'disconnect':
+                    result = chatgpt_auth.disconnect()
+                else:
+                    raise ValueError('Invalid request')
+                self.json_response(200, result)
+                return
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not 1 <= len(messages) <= 20:
+                raise ValueError("Provide between 1 and 20 messages.")
+            if any(not isinstance(m, dict) or set(m) != {"role", "content"} or m["role"] not in ("user", "assistant") or not isinstance(m["content"], str) or not 1 <= len(m["content"]) <= (4000 if m["role"] == "user" else 12000) for m in messages) or messages[-1]["role"] != "user":
+                raise ValueError("Invalid chat messages.")
+            conversation_id = conversations.valid_id(body.get('conversation_id'))
+            model = body.get('model')
+            if not isinstance(model, str) or not model or len(model) > 128:
+                raise ValueError('Select a model')
+            conversations.save_message(conversation_id, 'user', messages[-1]['content'])
+            user_message_saved = True
+            reply = assistant.chat(messages, model=body.get('model'))
+            conversations.save_message(conversation_id, 'assistant', reply, model)
+            self.json_response(200, {"reply": reply, 'conversation_id': conversation_id})
+        except LookupError:
+            self.json_response(404, {'error': 'Conversation not found.'})
+        except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
+            self.json_response(400, {"error": "Invalid chat request.", 'user_message_saved': user_message_saved})
+        except RuntimeError as error:
+            self.json_response(503, {"error": str(error), 'user_message_saved': user_message_saved})
+        except Exception:
+            self.json_response(502, {"error": "Unable to complete the OpenAI request. Check your ChatGPT connection and plan limits, then try again.", 'user_message_saved': user_message_saved})
+
+
+if __name__ == "__main__":
+    cache.initialize()
+    server = ThreadingHTTPServer(("127.0.0.1", 8000), Handler)
+    print("Open http://127.0.0.1:8000 (press Ctrl+C to stop)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

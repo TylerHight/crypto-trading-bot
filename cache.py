@@ -1,0 +1,123 @@
+"""Small persistent cache for exchange responses, with explicit expiry."""
+import json
+import sqlite3
+import time
+import threading
+from contextlib import closing
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().parent / "market_data.sqlite3"
+_lock = threading.Lock()
+_initialized = set()
+
+
+def _store_data(db, key, payload, fetched_at):
+    if key.startswith('kraken_quote:'):
+        if isinstance(payload, dict) and payload.get('product_id') and payload.get('price'):
+            db.execute('INSERT OR IGNORE INTO kraken_snapshots (product_id, fetched_at, price, quote_currency) VALUES (?, ?, ?, ?)',
+                       (payload['product_id'], fetched_at, payload['price'], payload['quote_currency_id']))
+    elif key.startswith('kraken_history:'):
+        if not isinstance(payload, dict) or not isinstance(payload.get('candles'), list):
+            return
+        rows = [(payload['product_id'], payload['granularity'], int(c['start']), c['open'], c['high'], c['low'], c['close'], c['volume'], fetched_at)
+                for c in payload['candles']]
+        db.executemany('''INSERT INTO kraken_candles (product_id, granularity, start, open, high, low, close, volume, fetched_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(product_id, granularity, start) DO UPDATE SET
+            open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close, volume=excluded.volume, fetched_at=excluded.fetched_at
+            WHERE excluded.fetched_at >= kraken_candles.fetched_at''', rows)
+    elif key.startswith("product:"):
+        if not isinstance(payload, dict) or not all(payload.get(field) for field in ("product_id", "price", "quote_currency_id")):
+            return
+        db.execute("""INSERT OR IGNORE INTO price_snapshots
+            (product_id, fetched_at, price, base_currency, quote_currency, change_24h, volume_24h)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""", (payload["product_id"], fetched_at, str(payload["price"]),
+            payload.get("base_currency_id"), payload["quote_currency_id"],
+            payload.get("price_percentage_change_24h"), payload.get("volume_24h")))
+    elif key.startswith("candles:") and isinstance(payload, dict):
+        product, granularity, candles = payload.get("product_id"), payload.get("granularity"), payload.get("candles")
+        if not product or not granularity or not isinstance(candles, list):
+            return
+        rows = []
+        for candle in candles:
+            if not isinstance(candle, dict) or not all(candle.get(field) is not None for field in ("start", "open", "high", "low", "close", "volume")):
+                continue
+            try:
+                start = int(candle["start"])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            rows.append((product, granularity, start, *(str(candle[field]) for field in ("open", "high", "low", "close", "volume")), fetched_at))
+        db.executemany("""INSERT INTO candles
+            (product_id, granularity, start, open, high, low, close, volume, fetched_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(product_id, granularity, start) DO UPDATE SET
+            open=excluded.open, high=excluded.high, low=excluded.low, close=excluded.close,
+            volume=excluded.volume, fetched_at=excluded.fetched_at
+            WHERE excluded.fetched_at >= candles.fetched_at""", rows)
+
+
+def initialize():
+    """Create analysis tables and migrate the existing cache once, atomically."""
+    path = str(Path(DB_PATH).resolve())
+    with _lock:
+        if path in _initialized and Path(path).exists():
+            return
+        with closing(sqlite3.connect(path, timeout=10)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS market_cache (cache_key TEXT PRIMARY KEY, fetched_at REAL NOT NULL, payload TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)")
+            db.execute("""CREATE TABLE IF NOT EXISTS price_snapshots (
+                product_id TEXT NOT NULL, fetched_at REAL NOT NULL, price TEXT NOT NULL,
+                base_currency TEXT, quote_currency TEXT NOT NULL, change_24h TEXT, volume_24h TEXT,
+                PRIMARY KEY (product_id, fetched_at))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS candles (
+                product_id TEXT NOT NULL, granularity TEXT NOT NULL, start INTEGER NOT NULL,
+                open TEXT NOT NULL, high TEXT NOT NULL, low TEXT NOT NULL, close TEXT NOT NULL,
+                volume TEXT NOT NULL, fetched_at REAL NOT NULL,
+                PRIMARY KEY (product_id, granularity, start))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')), content TEXT NOT NULL,
+                created_at REAL NOT NULL, model TEXT,
+                FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)""")
+            db.execute("CREATE INDEX IF NOT EXISTS chat_messages_conversation ON chat_messages(conversation_id, id)")
+            db.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute('''CREATE TABLE IF NOT EXISTS kraken_snapshots (product_id TEXT NOT NULL, fetched_at REAL NOT NULL,
+                price TEXT NOT NULL, quote_currency TEXT NOT NULL, PRIMARY KEY(product_id, fetched_at))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS kraken_candles (product_id TEXT NOT NULL, granularity TEXT NOT NULL,
+                start INTEGER NOT NULL, open TEXT NOT NULL, high TEXT NOT NULL, low TEXT NOT NULL,
+                close TEXT NOT NULL, volume TEXT NOT NULL, fetched_at REAL NOT NULL,
+                PRIMARY KEY(product_id, granularity, start))''')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE name = ?", ("cache_to_market_tables_v1",)).fetchone():
+                for key, fetched_at, raw in db.execute("SELECT cache_key, fetched_at, payload FROM market_cache").fetchall():
+                    try:
+                        payload = json.loads(raw)
+                        _store_data(db, key, payload, fetched_at)
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                db.execute("INSERT INTO schema_migrations (name) VALUES (?)", ("cache_to_market_tables_v1",))
+        _initialized.add(path)
+
+
+def connect():
+    initialize()
+    db = sqlite3.connect(DB_PATH, timeout=10)
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def get(key, ttl):
+    with closing(connect()) as db:
+        row = db.execute("SELECT fetched_at, payload FROM market_cache WHERE cache_key = ?", (key,)).fetchone()
+    if row and 0 <= time.time() - row[0] < ttl:
+        return json.loads(row[1]), row[0]
+    return None
+
+
+def put(key, payload, fetched_at=None):
+    if fetched_at is None:
+        fetched_at = time.time()
+    with closing(connect()) as db, db:
+        db.execute("INSERT OR REPLACE INTO market_cache (cache_key, fetched_at, payload) VALUES (?, ?, ?)", (key, fetched_at, json.dumps(payload)))
+        _store_data(db, key, payload, fetched_at)
+    return fetched_at

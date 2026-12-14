@@ -1,0 +1,27 @@
+.quote { padding: 0 0 24px; border-bottom: 1px solid #e6ede3; }
+.quote-label { color: #607c65; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+.quote-value { color: #263e30; font: 400 36px/1.2 'DM Serif Display', Georgia, serif; margin: 8px 0; }
+.quote-time, .chart-hint { color: #7a9080; font-size: 11px; }
+.chart-readout { color: #304c39; font-size: 13px; font-weight: 700; margin: 24px 0 15px; min-height: 20px; }
+.chart-layout { display: flex; gap: 12px; align-items: stretch; }
+.chart-axis { width: 105px; flex: none; display: flex; flex-direction: column; justify-content: space-between; text-align: right; color: #718879; font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart-plot { flex: 1; min-width: 0; padding: 5px 4px; }
+.history-card .chart-plot svg { width: 100%; height: 250px; display: block; overflow: visible; margin: 0; border: 0; background: none; touch-action: pan-y; }
+.chart-grid { stroke: #e1e9df; stroke-width: 1; stroke-dasharray: 3 4; }
+.chart-line { fill: none; stroke: #527d5d; stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; }
+.chart-cross { stroke: #9bb29d; stroke-width: 1; stroke-dasharray: 4 4; }
+.chart-marker { fill: #365a47; stroke: #fff; stroke-width: 2; }
+.chart-dates { display: flex; justify-content: space-between; gap: 8px; margin: 10px 4px 0 117px; color: #718879; font-size: 10px; }
+.chart-dates span:nth-child(2) { text-align: center; }
+.chart-dates span:last-child { text-align: right; }
+.chart-slider { display: block; width: calc(100% - 117px); height: auto; margin: 14px 0 4px 117px; padding: 0; accent-color: #527d5d; cursor: pointer; }
+.chart-hint { margin: 8px 0 14px 117px; }
+@media (max-width: 550px) {
+  .quote-value { font-size: 30px; }
+  .chart-axis { width: 73px; font-size: 9px; }
+  .chart-layout { gap: 7px; }
+  .chart-dates { margin-left: 80px; font-size: 9px; }
+  .chart-slider { width: calc(100% - 80px); margin-left: 80px; }
+  .chart-hint { margin-left: 80px; }
+  .history-card .chart-plot svg { height: 210px; }
+}

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f4">
+  <title>Spotlight — AI-assisted trading</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/chart.css">
+  <link rel="stylesheet" href="/chat.css">
+  <link rel="stylesheet" href="/overlay.css">
+  <script src="/app.js" defer></script>
+  <script src="/watchlist.js" defer></script>
+  <script src="/vendor/marked.umd.js" defer></script>
+  <script src="/vendor/purify.min.js" defer></script>
+  <script src="/chat.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="Spotlight home"><span class="brand-mark">✳</span><span>spotlight<span class="brand-dot">.</span></span></a>
+      <div class="side-label">WORKSPACE</div>
+      <div class="nav-active"><span class="nav-icon">◈</span> Market overview <span class="nav-arrow">↗</span></div>
+      <div class="sidebar-bottom"><span class="pulse"></span><span><strong>Kraken</strong><small>Public market data</small></span></div>
+    </aside>
+    <main>
+      <header class="topbar"><span>Workspace <span class="slash">/</span> <strong>Market overview</strong></span><span class="top-tag"><span class="pulse"></span> PUBLIC MARKET DATA</span></header>
+      <div class="content">
+        <div class="heading-row"><div><div class="eyebrow"><span class="eyebrow-line"></span> AI-ASSISTED TRADING</div><h1>Research markets.<br><em>Trade informed.</em></h1><p class="intro">Explore market data and research ideas with your AI assistant.</p></div><div class="heading-aside"><span>01 / OVERVIEW</span><p>Your trading research workspace.</p></div></div>
+        <section class="workspace" aria-label="Market price lookup">
+          <div class="section-head"><div><span class="section-kicker">MARKET EXPLORER</span><h2>Find a market</h2><p>Look up a trading pair to see its latest price.</p></div><span class="section-number">01</span></div>
+          <form id="lookup-form"><label for="product">TRADING PAIR</label><div class="search-row"><div class="input-wrap"><span class="search-icon">⌕</span><input id="product" name="product" value="BTC-USD" placeholder="e.g. BTC-USD" autocomplete="off" required aria-describedby="input-help"></div><button class="primary" type="submit">Get price <span>↗</span></button></div><div class="form-bottom"><span id="input-help">Enter a Kraken pair, like BTC-USD.</span><div class="quick"><span>TRY</span><button type="button" data-pair="BTC-USD">BTC</button><button type="button" data-pair="ETH-USD">ETH</button><button type="button" data-pair="SOL-USD">SOL</button></div></div><p id="market-view-status" class="history-meta" role="status"></p></form>
+        </section>
+        <div class="result-header history-header"><div><span class="section-kicker">HISTORICAL DATA</span><h2>Price history <span class="asterisk">✳</span></h2></div><div class="window-buttons" aria-label="Time window"><button type="button" data-window="1h">1H</button><button type="button" data-window="24h" class="selected" aria-pressed="true">24H</button><button type="button" data-window="7d">7D</button></div></div>
+        <section class="history-card" aria-label="Price history"><div id="result" aria-live="polite" aria-busy="false"><div class="empty">Fetching the latest price…</div></div><div id="history" aria-live="polite" aria-busy="false"><div class="empty">Loading price history…</div></div><p class="history-note">Chart shows Kraken candle closing prices; the latest quote above is fetched separately. The current candle may change, and missing candles appear as gaps.</p></section>
+        <div class="result-header"><div><span class="section-kicker">ASSISTANT RESEARCH</span><h2>Top 10 to watch <span class="asterisk">✳</span></h2></div><span class="result-source">UPDATED BY YOUR ASSISTANT</span></div>
+        <section class="watchlist-card" aria-label="Assistant research watchlist"><div id="watchlist" aria-live="polite"><div class="empty">Loading watchlist…</div></div><p class="history-note">Research watchlist, not an order. Kraken pair matches use symbols only; verify token identity and availability before trading.</p></section>
+        <div class="bottom-note"><span>✳</span><p><strong>A little context goes a long way.</strong><br>Prices can change quickly and may differ from the price you receive when trading.</p></div>
+        <footer><span>SPOTLIGHT <span>✳</span> MARKET OVERVIEW</span><span>AI-ASSISTED TRADING RESEARCH</span></footer>
+      </div>
+    </main>
+  </div>
+  <button type="button" id="chat-toggle" class="chat-launcher" aria-controls="chat-panel" aria-expanded="false"><span aria-hidden="true">✳</span> Ask assistant</button>
+  <section id="chat-panel" class="chat-panel" role="region" aria-labelledby="chat-title" hidden>
+    <button type="button" id="chat-resize" class="chat-resize" aria-label="Resize chat panel. Drag or use arrow keys." title="Drag or use arrow keys to resize">◤</button>
+    <header class="chat-header" id="chat-drag" tabindex="0" aria-label="Move assistant panel. Drag or use arrow keys." title="Drag or use arrow keys to move"><div><span class="chat-kicker">SPOTLIGHT ASSISTANT</span><h2 id="chat-title">Ask about the market</h2></div><button type="button" id="chat-close" class="chat-close" aria-label="Close assistant">×</button></header>
+    <div class="chat-toolbar"><div class="chat-tabs" aria-label="Assistant views"><button type="button" id="chat-tab" class="chat-tab active" aria-pressed="true">Chat</button><button type="button" id="prompt-tab" class="chat-tab" aria-pressed="false">Prompt</button><button type="button" id="settings-tab" class="chat-tab" aria-pressed="false">Settings</button></div><button type="button" id="chat-clear" class="chat-clear">New conversation</button></div>
+    <div id="chat-history-bar" class="chat-history-bar"><label for="chat-history">HISTORY</label><select id="chat-history" aria-label="Saved conversations"><option value="">New conversation</option></select></div>
+    <div id="chat-messages" class="chat-messages" role="log" aria-live="polite" aria-label="Conversation"><div class="chat-welcome">Try asking: “How has BTC-USD moved in the last 24 hours?”</div></div>
+    <form id="chat-form" class="chat-form"><div class="model-setting"><label for="chat-model">MODEL</label><select id="chat-model" disabled><option value="">Connect in Settings to load models</option></select></div><label for="chat-input">YOUR MESSAGE</label><div class="chat-compose"><textarea id="chat-input" rows="2" maxlength="4000" placeholder="Ask about a market…" required></textarea><button type="submit" class="primary" id="chat-send">Send <span>↗</span></button></div><p id="chat-status" class="chat-status" aria-live="polite">Uses your ChatGPT plan when connected. <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Manage usage</a></p></form>
+    <div id="prompt-view" class="settings-view" hidden><h3>Default prompt</h3><p>These instructions apply to every chat, including existing conversations, starting with your next message. The app’s core instructions also apply.</p><form id="prompt-form" class="prompt-form"><label for="prompt-input">YOUR DEFAULT INSTRUCTIONS</label><textarea id="prompt-input" maxlength="6000" rows="9" disabled></textarea><div class="prompt-actions"><button id="prompt-save" type="submit" class="primary" disabled>Save prompt</button><button id="prompt-reset" type="button" class="chat-clear" disabled>Restore default</button></div><p id="prompt-status" class="settings-note" role="status">Loading prompt…</p></form></div>
+    <div id="settings-view" class="settings-view" hidden><h3>Use your ChatGPT plan</h3><p>Sign in and authorize this local app to use your eligible ChatGPT plan. Usage counts toward your existing allowance.</p><p id="key-status" class="key-status" role="status">Checking connection…</p><button id="chatgpt-connect" type="button" class="primary settings-button">Continue with ChatGPT</button><button type="button" id="chatgpt-disconnect" class="chat-clear" hidden>Disconnect</button><p class="settings-note"><a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">Manage ChatGPT usage ↗</a> · Access depends on your plan and account eligibility.</p><p id="settings-message" class="settings-message" role="status"></p></div>
+  </section>
+</body>
+</html>
