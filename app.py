@@ -18,6 +18,8 @@ import view_settings
 import alerts
 import research_history
 import email_notifications
+import paper
+import alert_automation
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -30,6 +32,8 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
           "/watchlist.js": ("watchlist.js", "text/javascript; charset=utf-8"),
           "/alerts.js": ("alerts.js", "text/javascript; charset=utf-8"),
+          "/paper.js": ("paper.js", "text/javascript; charset=utf-8"),
+          "/paper.css": ("paper.css", "text/css; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8")}
 
 
@@ -56,6 +60,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == '/api/alerts':
             self.json_response(200, alerts.snapshot())
+            return
+        if url.path == '/api/alert-automation':
+            self.json_response(200, alert_automation.status())
+            return
+        if url.path == '/api/paper':
+            self.json_response(200, paper.snapshot(include_cash_history=True))
             return
         if url.path == '/api/alert-history':
             try:
@@ -88,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(502, {"error": "Could not reach Kraken. Please try again."})
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/chatgpt", "/api/conversations", "/api/prompt", "/api/view-settings", "/api/alerts", "/api/alert-email"):
+        if self.path not in ("/api/chat", "/api/chatgpt", "/api/conversations", "/api/prompt", "/api/view-settings", "/api/alerts", "/api/alert-email", "/api/paper", "/api/alert-automation"):
             self.json_response(404, {"error": "Not found"})
             return
         host = self.headers.get("Host", "")
@@ -105,6 +115,30 @@ class Handler(BaseHTTPRequestHandler):
             if length <= 0 or length > 240000:
                 raise ValueError("Chat request is too large or empty.")
             body = json.loads(self.rfile.read(length))
+            if self.path == '/api/alert-automation':
+                if isinstance(body, dict) and body.get('action') == 'set' and set(body) == {'action', 'enabled'}:
+                    result = alert_automation.set_enabled(body['enabled'])
+                elif isinstance(body, dict) and body.get('action') == 'retry' and set(body) == {'action', 'event_id'}:
+                    alert_automation.retry(body['event_id'])
+                    result = alert_automation.status()
+                else:
+                    raise ValueError('Invalid automation request.')
+                self.json_response(200, result)
+                return
+            if self.path == '/api/paper':
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid paper order request.')
+                action = body.get('action')
+                if action == 'place' and {'action', 'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit'} <= set(body) <= {'action', 'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'}:
+                    result = paper.place(**{key: value for key, value in body.items() if key != 'action'})
+                elif action in ('cancel', 'close') and set(body) == {'action', 'id'}:
+                    result = paper.manage(body['id'], action)
+                elif action == 'set_cash' and set(body) == {'action', 'amount'}:
+                    result = paper.set_cash(body['amount'])
+                else:
+                    raise ValueError('Invalid paper order request.')
+                self.json_response(200, result)
+                return
             if self.path == '/api/alert-email':
                 if not isinstance(body, dict):
                     raise ValueError('Invalid request.')
@@ -134,6 +168,9 @@ class Handler(BaseHTTPRequestHandler):
                 elif body.get('action') == 'cancel' and set(body) == {'action', 'id'}:
                     alerts.cancel(body['id'])
                     self.json_response(200, {'cancelled': True})
+                elif body.get('action') == 'hide' and set(body) == {'action', 'id'}:
+                    alerts.hide_triggered(body['id'])
+                    self.json_response(200, {'hidden': True})
                 else:
                     raise ValueError('Invalid alert request')
                 return
@@ -193,8 +230,9 @@ class Handler(BaseHTTPRequestHandler):
             messages = body.get("messages")
             if not isinstance(messages, list) or not 1 <= len(messages) <= 20:
                 raise ValueError("Provide between 1 and 20 messages.")
-            if any(not isinstance(m, dict) or set(m) != {"role", "content"} or m["role"] not in ("user", "assistant") or not isinstance(m["content"], str) or not 1 <= len(m["content"]) <= (4000 if m["role"] == "user" else 12000) for m in messages) or messages[-1]["role"] != "user":
-                raise ValueError("Invalid chat messages.")
+            if any(not isinstance(m, dict) or set(m) != {"role", "content"} or m["role"] not in ("user", "assistant") or not isinstance(m["content"], str) or not 1 <= len(m["content"]) <= (4000 if m["role"] == "user" else 30000) for m in messages) or messages[-1]["role"] != "user":
+                self.json_response(400, {'error': 'The conversation contains an invalid or overly long message. Refresh the app and try again.', 'user_message_saved': False})
+                return
             conversation_id = conversations.valid_id(body.get('conversation_id'))
             model = body.get('model')
             if not isinstance(model, str) or not model or len(model) > 128:
@@ -207,11 +245,14 @@ class Handler(BaseHTTPRequestHandler):
         except LookupError:
             self.json_response(404, {'error': 'Conversation not found.'})
         except (ValueError, TypeError, AttributeError, UnicodeDecodeError) as error:
-            message = str(error) if self.path in ('/api/alerts', '/api/alert-email') and isinstance(error, ValueError) else 'Invalid request.'
+            message = str(error) if self.path in ('/api/alerts', '/api/alert-email', '/api/paper') and isinstance(error, ValueError) else 'Invalid request.'
             self.json_response(400, {"error": message, 'user_message_saved': user_message_saved})
         except RuntimeError as error:
             self.json_response(503, {"error": str(error), 'user_message_saved': user_message_saved})
         except Exception:
+            if self.path == '/api/paper':
+                self.json_response(502, {'error': 'Unable to complete the paper order request. Check the Kraken connection and refresh the wallet.'})
+                return
             self.json_response(502, {"error": "Unable to complete the OpenAI request. Check your ChatGPT connection and plan limits, then try again.", 'user_message_saved': user_message_saved})
 
 
@@ -222,6 +263,8 @@ if __name__ == "__main__":
     try:
         alerts.start_worker()
         email_notifications.start_worker()
+        paper.start_worker()
+        alert_automation.start_worker()
         server.serve_forever()
     except KeyboardInterrupt:
         pass

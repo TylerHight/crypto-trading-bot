@@ -85,6 +85,27 @@ class ResearchHistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             research_history.alert_changes(start=10, end=10)
 
+    def test_assistant_can_cancel_only_active_alert(self):
+        ident = alerts.create('BTC-USD', '100', 15, 'none', '')
+        self.assertEqual(assistant.run_tool('cancel_price_monitor', {'id': ident})['cancelled'], True)
+        self.assertEqual(alerts.snapshot()['alerts'][0]['status'], 'cancelled')
+        self.assertIn('error', assistant.run_tool('cancel_price_monitor', {'id': ident}))
+        self.assertEqual(research_history.alert_changes(alert_id=ident)['changes'][0]['action'], 'cancelled')
+
+    def test_hide_triggered_preserves_history_and_trigger_event(self):
+        ident = alerts.create('BTC-USD', '100', 15, 'none', '')
+        with self.assertRaises(ValueError):
+            alerts.hide_triggered(ident)
+        current = alerts.snapshot()['alerts'][0]
+        alerts._update(current, {'state': 'triggered'}, 2000)
+        alerts.hide_triggered(ident)
+        self.assertEqual(alerts.snapshot()['alerts'], [])
+        self.assertEqual(alerts.snapshot()['events'][0]['hidden'], 1)
+        self.assertEqual(research_history.alert_changes(alert_id=ident)['changes'][0]['action'], 'hidden')
+        self.assertEqual(len(research_history.alert_changes(alert_id=ident, action='triggered')['changes']), 1)
+        with self.assertRaises(ValueError):
+            alerts.hide_triggered(ident)
+
     def test_history_write_failure_rolls_back_changes(self):
         with patch('cache.record_alert_revision', side_effect=RuntimeError('storage failed')):
             with self.assertRaises(RuntimeError):

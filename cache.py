@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent / "market_data.sqlite3"
+DEFAULT_PAPER_START = '20'
 _lock = threading.Lock()
 _initialized = set()
 
@@ -101,6 +102,58 @@ def initialize():
                 FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)""")
             db.execute("CREATE INDEX IF NOT EXISTS chat_messages_conversation ON chat_messages(conversation_id, id)")
             db.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_orders (
+                id INTEGER PRIMARY KEY, product TEXT NOT NULL, quantity TEXT NOT NULL,
+                entry_type TEXT NOT NULL, entry_price TEXT NOT NULL, budget TEXT NOT NULL,
+                stop_loss TEXT, take_profit TEXT, status TEXT NOT NULL, created_at REAL NOT NULL,
+                updated_at REAL NOT NULL, resting INTEGER NOT NULL DEFAULT 0, exit_reason TEXT,
+                detail TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_fills (
+                id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES paper_orders(id),
+                side TEXT NOT NULL, quantity TEXT NOT NULL, price TEXT NOT NULL, gross TEXT NOT NULL,
+                fee TEXT NOT NULL, liquidity TEXT NOT NULL, reason TEXT NOT NULL, filled_at REAL NOT NULL,
+                UNIQUE(order_id, side))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_marks (
+                product TEXT PRIMARY KEY, bid TEXT NOT NULL, observed_at REAL NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_portfolio_values (
+                id INTEGER PRIMARY KEY, recorded_at REAL NOT NULL, cash_usd TEXT NOT NULL,
+                assets_usd TEXT NOT NULL, total_usd TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_cash_adjustments (
+                id INTEGER PRIMARY KEY, amount TEXT NOT NULL, recorded_at REAL NOT NULL,
+                after_fill_id INTEGER NOT NULL)""")
+            columns = {row[1] for row in db.execute('PRAGMA table_info(paper_orders)')}
+            for name in ('strategy', 'rationale'):
+                if name not in columns:
+                    db.execute(f'ALTER TABLE paper_orders ADD COLUMN {name} TEXT')
+            if 'alert_event_id' not in columns:
+                db.execute('ALTER TABLE paper_orders ADD COLUMN alert_event_id INTEGER')
+            db.execute('CREATE UNIQUE INDEX IF NOT EXISTS paper_order_alert_event ON paper_orders(alert_event_id) WHERE alert_event_id IS NOT NULL')
+            db.execute('''CREATE TABLE IF NOT EXISTS paper_order_events (
+                id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES paper_orders(id),
+                event TEXT NOT NULL, status TEXT NOT NULL, exit_reason TEXT, resting INTEGER NOT NULL,
+                detail TEXT, recorded_at REAL NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS paper_fill_context (
+                fill_id INTEGER PRIMARY KEY REFERENCES paper_fills(id), observed_at REAL NOT NULL,
+                last_price TEXT NOT NULL, asks TEXT NOT NULL, bids TEXT NOT NULL,
+                fee_rate TEXT NOT NULL, source TEXT NOT NULL)''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS paper_order_created AFTER INSERT ON paper_orders
+                BEGIN INSERT INTO paper_order_events(order_id,event,status,exit_reason,resting,detail,recorded_at)
+                VALUES (NEW.id,'created',NEW.status,NEW.exit_reason,NEW.resting,NEW.detail,NEW.created_at); END''')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS paper_order_updated AFTER UPDATE ON paper_orders
+                WHEN OLD.status IS NOT NEW.status OR OLD.exit_reason IS NOT NEW.exit_reason
+                  OR OLD.resting IS NOT NEW.resting OR OLD.detail IS NOT NEW.detail
+                BEGIN INSERT INTO paper_order_events(order_id,event,status,exit_reason,resting,detail,recorded_at)
+                VALUES (NEW.id,'changed',NEW.status,NEW.exit_reason,NEW.resting,NEW.detail,NEW.updated_at); END''')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE name='paper_analytics_v1'").fetchone():
+                db.execute('''INSERT INTO paper_order_events(order_id,event,status,exit_reason,resting,detail,recorded_at)
+                    SELECT id,'baseline',status,exit_reason,resting,detail,? FROM paper_orders''', (time.time(),))
+                db.execute("INSERT INTO schema_migrations(name) VALUES ('paper_analytics_v1')")
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE name='paper_start_cash_v1'").fetchone():
+                existing = any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+                               for table in ('paper_orders', 'paper_fills', 'paper_cash_adjustments'))
+                initial = '10000' if existing else DEFAULT_PAPER_START
+                db.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES ('paper_start_cash',?)", (initial,))
+                db.execute("INSERT INTO schema_migrations(name) VALUES ('paper_start_cash_v1')")
             db.execute('''CREATE TABLE IF NOT EXISTS kraken_snapshots (product_id TEXT NOT NULL, fetched_at REAL NOT NULL,
                 price TEXT NOT NULL, quote_currency TEXT NOT NULL, PRIMARY KEY(product_id, fetched_at))''')
             db.execute('''CREATE TABLE IF NOT EXISTS kraken_candles (product_id TEXT NOT NULL, granularity TEXT NOT NULL,
@@ -112,10 +165,16 @@ def initialize():
                 hold_minutes INTEGER NOT NULL, confirmation TEXT NOT NULL, rationale TEXT NOT NULL,
                 status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
                 monitoring_since REAL NOT NULL, last_checked REAL, last_error TEXT)''')
+            if 'hidden' not in {row[1] for row in db.execute('PRAGMA table_info(price_alerts)')}:
+                db.execute('ALTER TABLE price_alerts ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0')
             db.execute('''CREATE TABLE IF NOT EXISTS alert_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id INTEGER NOT NULL,
                 product TEXT NOT NULL, threshold TEXT NOT NULL, message TEXT NOT NULL,
                 triggered_at REAL NOT NULL, FOREIGN KEY(alert_id) REFERENCES price_alerts(id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS alert_ai_jobs (
+                event_id INTEGER PRIMARY KEY REFERENCES alert_events(id), conversation_id TEXT NOT NULL,
+                status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                model TEXT, order_id INTEGER REFERENCES paper_orders(id), error TEXT)''')
             db.execute('''CREATE TABLE IF NOT EXISTS alert_email_outbox (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL UNIQUE,
                 sender TEXT NOT NULL, recipient TEXT NOT NULL, status TEXT NOT NULL,

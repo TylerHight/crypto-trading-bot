@@ -113,7 +113,7 @@
 .alert-editor textarea { height: auto; min-height: 50px; resize: vertical; }
 .alert-actions { display: flex; gap: 8px; margin-top: 10px; }
 .alert-actions .primary { min-height: 40px; }
-.alert-events { border-top: 1px solid #edf1ea; margin-top: 15px; }
+.alert-events { margin-top: 10px; }
 .alert-events p { color: #536e5b; font-size: 11px; line-height: 1.6; }
 .alert-history-panel { border-top: 1px solid #edf1ea; margin-top: 16px; padding-top: 16px; }
 .alert-history-panel summary { color: #365a47; cursor: pointer; font-size: 13px; font-weight: 700; }

@@ -11,6 +11,7 @@ import alert_rules
 import cache
 import kraken
 import email_notifications
+import alert_automation
 from price import validate_product
 
 CONFIRMATIONS = {'none', 'volume', 'momentum', 'btc_recovery', 'volume_momentum', 'volume_btc_recovery', 'volume_momentum_btc_recovery'}
@@ -84,11 +85,22 @@ def cancel(alert_id):
         cache.record_alert_revision(db, alert_id, 'cancelled', now)
 
 
+def hide_triggered(alert_id):
+    if type(alert_id) is not int or alert_id < 1:
+        raise ValueError('Invalid alert ID.')
+    now = time.time()
+    with closing(cache.connect()) as db, db:
+        changed = db.execute("UPDATE price_alerts SET hidden=1 WHERE id=? AND status='triggered' AND hidden=0", (alert_id,)).rowcount
+        if not changed:
+            raise ValueError('Triggered alert not found or already hidden.')
+        cache.record_alert_revision(db, alert_id, 'hidden', now)
+
+
 def snapshot():
     with closing(cache.connect()) as db:
         db.row_factory = __import__('sqlite3').Row
-        rules = [dict(row) for row in db.execute('SELECT * FROM price_alerts ORDER BY id DESC LIMIT 200')]
-        events = [dict(row) for row in db.execute('SELECT * FROM alert_events ORDER BY id DESC LIMIT 100')]
+        rules = [dict(row) for row in db.execute('SELECT * FROM price_alerts WHERE hidden=0 ORDER BY id DESC LIMIT 200')]
+        events = [dict(row) for row in db.execute('SELECT e.*, a.hidden FROM alert_events e JOIN price_alerts a ON a.id=e.alert_id ORDER BY e.id DESC LIMIT 100')]
     return {'alerts': rules, 'events': events}
 
 
@@ -170,6 +182,7 @@ def _update(alert, result, now):
                 event = db.execute('INSERT INTO alert_events(alert_id, product, threshold, message, triggered_at) VALUES (?, ?, ?, ?, ?)', (alert['id'], alert['product'], alert['threshold'], message, now))
                 cache.record_alert_revision(db, alert['id'], 'triggered', now)
                 email_notifications.enqueue(db, event.lastrowid, now)
+                alert_automation.enqueue(db, event.lastrowid, now)
         else:
             db.execute("UPDATE price_alerts SET status=?, updated_at=?, last_checked=?, last_error=? WHERE id=? AND updated_at=? AND status IN ('monitoring','data_unavailable')", (result['state'], now, now, result['reason'] if result['state'] == 'data_unavailable' else None, alert['id'], alert['updated_at']))
 

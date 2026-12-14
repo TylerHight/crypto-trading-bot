@@ -1,0 +1,35 @@
+.workspace-nav { display: flex; gap: 8px; align-items: center; }
+.workspace-nav a { color: #526d5a; border-radius: 6px; font-size: 13px; font-weight: 700; text-decoration: none; padding: 8px 12px; }
+.workspace-nav a[aria-current] { background: #dce7d3; color: #304f3d; }
+.workspace-nav a:hover { background: #edf2e9; }
+.workspace-title { margin: 0 0 12px; }
+.workspace-title h1 { margin: 8px 0 0; }
+[data-workspace] { padding-bottom: 26px; }
+.paper-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 10px; margin-top: 24px; }
+.paper-stat { background: #eaf0e5; border-radius: 8px; padding: 14px; }
+.paper-stat span { color: #526d5a; display: block; font-size: 11px; margin-bottom: 6px; }
+.paper-stat strong { color: #263e30; font-size: 19px; font-variant-numeric: tabular-nums; }
+.paper-card { margin: 16px 0; }
+.paper-card h2 { margin: 0 0 14px; font: 24px Georgia, serif; }
+.paper-card form { margin: 0; }
+.paper-card .primary { min-height: 40px; }
+.paper-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.paper-fields input, .paper-fields select { display: block; width: 100%; height: 38px; margin-top: 6px; padding: 8px; border: 1px solid #dfe7dc; border-radius: 5px; background: #fff; color: #30483a; font: inherit; font-size: 13px; letter-spacing: normal; }
+.paper-rationale { display: block; margin-top: 12px; }
+.paper-rationale textarea { display: block; width: 100%; margin-top: 6px; padding: 8px; border: 1px solid #dfe7dc; border-radius: 5px; font: 13px 'DM Sans', sans-serif; resize: vertical; }
+.paper-order { display: flex; align-items: start; justify-content: space-between; gap: 12px; border-top: 1px solid #edf1ea; padding: 12px 0; font-size: 13px; }
+.paper-order p { color: #526d5a; margin: 4px 0 0; }
+.paper-card summary { cursor: pointer; color: #365a47; font-size: 12px; margin-top: 14px; }
+.cash-legend { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 10px 0; font-size: 12px; font-weight: 700; }
+.cash-buy { color: #a94236; }
+.cash-sell { color: #226649; }
+.cash-adjustment { color: #6450a0; }
+#paper-cash-chart, #paper-portfolio-chart { display: block; width: 100%; height: 245px; }
+.cash-readout { display: block; min-height: 2.5em; color: #304c39; font-size: 12px; line-height: 1.5; }
+.cash-select { display: block; height: auto; padding: 0; accent-color: #527d5d; }
+.paper-card .cash-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 10px; }
+.cash-form input { display: block; height: 40px; margin-top: 5px; padding: 8px 10px; text-align: left; }
+@media (max-width: 550px) {
+  .top-tag { display: none; }
+  .workspace-nav { gap: 2px; }
+}

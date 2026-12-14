@@ -56,7 +56,7 @@ def alert_changes(alert_id=None, product=None, start=None, end=None, limit=20, o
             raise ValueError('Invalid product filter.')
         clauses.append('instr(product, ?) > 0'); args.append(product_contains.strip().upper())
     if action is not None:
-        if action not in ('created', 'edited', 'cancelled', 'triggered', 'baseline'):
+        if action not in ('created', 'edited', 'cancelled', 'triggered', 'baseline', 'hidden'):
             raise ValueError('Invalid history event.')
         clauses.append('action = ?'); args.append(action)
     where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''

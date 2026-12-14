@@ -89,6 +89,16 @@ class ConversationTests(unittest.TestCase):
             urlopen(req, timeout=5)
         self.assertEqual(error.exception.code, 403)
 
+    def test_hide_triggered_alert_endpoint(self):
+        with patch('alerts.kraken._pair', return_value=('BTC-USD', {'key': 'XXBTZUSD'})):
+            ident = alerts.create('BTC-USD', '100', 1, 'none', '')
+        with self.assertRaises(HTTPError):
+            self.post('/api/alerts', {'action': 'hide', 'id': ident})
+        alerts._update(alerts.snapshot()['alerts'][0], {'state': 'triggered'}, 3000)
+        self.assertTrue(self.post('/api/alerts', {'action': 'hide', 'id': ident})['hidden'])
+        with urlopen(self.base + '/api/alert-history?action=hidden', timeout=5) as response:
+            self.assertEqual(json.load(response)['changes'][0]['alert_id'], ident)
+
     def test_missing_or_invalid_conversation(self):
         with self.assertRaises(ValueError): conversations.valid_id('bad-id')
         with self.assertRaises(LookupError): conversations.load(str(uuid.uuid4()))
@@ -105,6 +115,28 @@ class ConversationTests(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f'http://127.0.0.1:{self.server.server_port}'
         self.assertEqual(self.post('/api/conversations', {'action': 'load', 'id': ident})['messages'], [{'role': 'user', 'content': 'Keep this question'}])
+
+    def test_followup_accepts_long_prior_assistant_reply_with_a_new_model(self):
+        ident = str(uuid.uuid4())
+        long_reply = 'A' * 13411
+        conversations.save_message(ident, 'user', 'First question')
+        conversations.save_message(ident, 'assistant', long_reply, 'old-model')
+        messages = conversations.load(ident) + [{'role': 'user', 'content': 'Follow-up'}]
+        with patch('assistant.chat', return_value='Done') as chat:
+            self.assertEqual(self.post('/api/chat', {'conversation_id': ident, 'model': 'new-model', 'messages': messages})['reply'], 'Done')
+        self.assertEqual(chat.call_args.args[0][1]['content'], long_reply)
+        self.assertEqual(conversations.load(ident)[-2:], [{'role': 'user', 'content': 'Follow-up'}, {'role': 'assistant', 'content': 'Done'}])
+
+    def test_invalid_chat_context_explains_error_without_saving_message(self):
+        ident = str(uuid.uuid4())
+        messages = [{'role': 'assistant', 'content': 'A' * 30001}, {'role': 'user', 'content': 'Follow-up'}]
+        with self.assertRaises(HTTPError) as error:
+            self.post('/api/chat', {'conversation_id': ident, 'model': 'model', 'messages': messages})
+        body = json.load(error.exception)
+        self.assertIn('overly long', body['error'])
+        self.assertFalse(body['user_message_saved'])
+        with self.assertRaises(LookupError):
+            conversations.load(ident)
 
     def test_market_view_restores_saved_selection(self):
         self.assertEqual(self.post('/api/view-settings', {'action': 'get'}), {'product': 'BTC-USD', 'window': '24h'})

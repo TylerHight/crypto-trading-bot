@@ -11,6 +11,17 @@
 .history-card .chart-plot svg { width: 100%; height: 250px; display: block; overflow: visible; margin: 0; border: 0; background: none; touch-action: pan-y; }
 .chart-grid { stroke: #e1e9df; stroke-width: 1; stroke-dasharray: 3 4; }
 .chart-alert-line { stroke: #bd6333; stroke-width: 2; stroke-dasharray: 7 4; }
+.chart-paper-line { stroke-width: 2; stroke-dasharray: 7 5; pointer-events: none; }
+.chart-paper-entry { stroke: #5274a5; }
+.chart-paper-stop { stroke: #b74d42; }
+.chart-paper-profit { stroke: #318259; }
+.chart-paper-details { padding: 11px 13px; margin-bottom: 12px; border: 1px solid #dfe8dc; border-radius: 6px; color: #304c39; font-size: 12px; line-height: 1.5; }
+.chart-paper-details p { margin: 5px 0; }
+.chart-paper-legend { display: flex; flex-wrap: wrap; gap: 5px 14px; }
+.chart-paper-key::before { content: ''; display: inline-block; width: 16px; margin-right: 5px; vertical-align: middle; border-top: 2px dashed; }
+.chart-paper-key-entry::before { border-color: #5274a5; }
+.chart-paper-key-stop::before { border-color: #b74d42; }
+.chart-paper-key-profit::before { border-color: #318259; }
 .chart-hold-line { stroke: #bd6333; stroke-width: 1.5; stroke-dasharray: 3 4; pointer-events: none; }
 .chart-hold-caption { color: #87401f; font-size: 11px; line-height: 1.5; margin: -4px 0 12px; }
 .chart-alert { color: #87401f; background: #fff5e9; border-left: 3px solid #bd6333; border-radius: 3px; padding: 9px 12px; margin: 0 0 12px; font-size: 13px; line-height: 1.5; }

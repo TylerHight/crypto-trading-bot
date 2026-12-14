@@ -8,8 +8,27 @@ let currentWindow = '24h';
 let viewRevision = 0;
 let viewSave = Promise.resolve();
 let selectedAlert = null;
+let selectedPaperOrder = null;
+let paperSelectionRevision = 0;
+let paperRefreshRequest = 0;
 const history = document.querySelector('#history');
 const marketViewStatus = document.querySelector('#market-view-status');
+
+function showWorkspace() {
+  const hash = location.hash.slice(1);
+  const page = ['markets', 'alerts', 'paper'].includes(hash) ? hash : 'markets';
+  document.querySelectorAll('[data-workspace]').forEach(panel => {
+    panel.hidden = panel.id !== 'workspace-' + page;
+  });
+  document.querySelectorAll('.workspace-nav a').forEach(link => {
+    if (link.hash === '#' + page) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
+  window.dispatchEvent(new CustomEvent('workspace-shown', {detail: page}));
+}
+
+window.addEventListener('hashchange', showWorkspace);
+showWorkspace();
 
 async function viewRequest(body) {
   const response = await fetch('/api/view-settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
@@ -45,14 +64,48 @@ window.addEventListener('select-market', event => {
   if (typeof product !== 'string' || !/^[A-Z0-9]+-[A-Z0-9]+$/.test(product)) return;
   const alert = event.detail.alert;
   selectedAlert = alert && alert.product === product && Number.isFinite(Number(alert.threshold)) && Number(alert.threshold) > 0 ? alert : null;
+  const order = event.detail.paperOrder;
+  selectedPaperOrder = order && order.product === product && Number.isInteger(order.id) ? order : null;
+  paperSelectionRevision++;
   setWidgetOpen(document.querySelector('[aria-controls="market-history-content"]'), true);
+  if (document.querySelector('#workspace-markets').hidden) {
+    window.history.pushState(null, '', '#markets');
+    showWorkspace();
+  }
   viewRevision++;
   lookup(product);
+  if (selectedPaperOrder) refreshSelectedPaperOrder();
   const target = document.querySelector('#market-history');
   const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   target.scrollIntoView({behavior: reduceMotion ? 'auto' : 'smooth', block: 'start'});
   document.querySelector('#market-history-title').focus({preventScroll: true});
 });
+
+async function refreshSelectedPaperOrder() {
+  if (!selectedPaperOrder) return;
+  const revision = paperSelectionRevision;
+  const request = ++paperRefreshRequest;
+  try {
+    const response = await fetch('/api/paper');
+    if (!response.ok) throw new Error('Unable to refresh paper order');
+    const data = await response.json();
+    if (revision !== paperSelectionRevision || request !== paperRefreshRequest || !selectedPaperOrder) return;
+    const updated = [...data.positions, ...data.orders, ...data.recent_orders].find(order => order.id === selectedPaperOrder.id);
+    if (!updated) {
+      selectedPaperOrder = {...selectedPaperOrder, unavailable: true};
+    } else {
+      selectedPaperOrder = updated;
+    }
+    if (currentProduct) loadHistory();
+  } catch {
+    if (revision === paperSelectionRevision && request === paperRefreshRequest && selectedPaperOrder) {
+      selectedPaperOrder = {...selectedPaperOrder, unavailable: true};
+      if (currentProduct) loadHistory();
+    }
+  }
+}
+window.addEventListener('paper-updated', refreshSelectedPaperOrder);
+setInterval(() => { if (selectedPaperOrder && !document.hidden) refreshSelectedPaperOrder(); }, 10000);
 
 window.addEventListener('alert-rules-refreshed', event => {
   if (!selectedAlert || selectedAlert.historical || !Array.isArray(event.detail)) return;
@@ -107,9 +160,17 @@ async function loadHistory() {
     if (points.length < 2) { history.replaceChildren(element('div', 'empty', 'Not enough historical data for this window.')); return; }
     const min = Math.min(...points.map(p => p.price)), max = Math.max(...points.map(p => p.price));
     const first = points[0].time, last = points[points.length - 1].time;
-    const span = max - min || Math.abs(max) * 0.01 || 1;
-    const floor = min - span * 0.08, ceiling = max + span * 0.08;
     const alert = selectedAlert && selectedAlert.product === data.product_id ? selectedAlert : null;
+    const paperOrder = selectedPaperOrder && selectedPaperOrder.product === data.product_id ? selectedPaperOrder : null;
+    const paperLevels = paperOrder ? [
+      {label: paperOrder.entry_type === 'limit' ? 'Buy limit' : 'Buy stop trigger', value: paperOrder.entry_price, type: 'entry'},
+      {label: 'Stop-loss', value: paperOrder.stop_loss, type: 'stop'},
+      {label: 'Take-profit', value: paperOrder.take_profit, type: 'profit'},
+    ].filter(level => level.value !== null && level.value !== undefined && Number.isFinite(Number(level.value)) && Number(level.value) > 0) : [];
+    const lower = Math.min(min, ...paperLevels.map(level => Number(level.value)));
+    const upper = Math.max(max, ...paperLevels.map(level => Number(level.value)));
+    const span = upper - lower || Math.abs(upper) * 0.01 || 1;
+    const floor = Math.max(0, lower - span * 0.08), ceiling = upper + span * 0.08;
     const alertPrice = alert ? Number(alert.threshold) : null;
     const holdMinutes = alert && !alert.historical ? Number(alert.holdMinutes) : 0;
     const holdStart = Number.isFinite(holdMinutes) && holdMinutes > 0 ? last - holdMinutes * 60 : null;
@@ -142,6 +203,15 @@ async function loadHistory() {
       alertLine.setAttribute('x1', '0'); alertLine.setAttribute('x2', '1000'); alertLine.setAttribute('y1', position); alertLine.setAttribute('y2', position);
       alertLine.setAttribute('class', 'chart-alert-line'); alertLine.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(alertLine);
     }
+    for (const level of paperLevels) {
+      const price = Number(level.value);
+      if (price < floor || price > ceiling) continue;
+      const line = document.createElementNS(ns, 'line');
+      const position = y({price});
+      line.setAttribute('x1', '0'); line.setAttribute('x2', '1000'); line.setAttribute('y1', position); line.setAttribute('y2', position);
+      line.setAttribute('class', `chart-paper-line chart-paper-${level.type}`);
+      line.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(line);
+    }
     const intervals = {'ONE_MINUTE': 60, 'FIVE_MINUTE': 300, 'ONE_HOUR': 3600};
     const line = document.createElementNS(ns, 'path');
     line.setAttribute('d', points.map((p, i) => `${i === 0 || p.time - points[i - 1].time > intervals[data.granularity] * 1.5 ? 'M' : 'L'}${x(p)},${y(p)}`).join(' '));
@@ -163,6 +233,32 @@ async function loadHistory() {
     const dates = element('div', 'chart-dates', ''); [first, (first + last) / 2, last].forEach(value => dates.append(element('span', '', formatTime(value))));
     const freshness = element('div', 'history-meta', `Fetched ${new Date(data.fetched_at * 1000).toLocaleTimeString()}${data.cached ? ' · cached' : ''} · ${data.granularity.toLowerCase().replaceAll('_', ' ')} candles`);
     const content = [readout];
+    if (paperOrder) {
+      const box = element('div', 'chart-paper-details', '');
+      const status = paperOrder.unavailable ? 'Status unavailable' : paperOrder.status === 'open' && paperOrder.exit_reason ? 'Exit queued' : paperOrder.status.replaceAll('_', ' ');
+      box.append(element('strong', '', `Paper order #${paperOrder.id} · ${status}`));
+      const money = value => new Intl.NumberFormat(undefined, {style: 'currency', currency: 'USD'}).format(Number(value));
+      let valueText;
+      if (paperOrder.unavailable) valueText = 'Current order details unavailable. Reopen the order from Paper Trading.';
+      else if (['pending', 'entry_triggered'].includes(paperOrder.status)) valueText = `Not yet bought · ${paperOrder.quantity} units · ${money(paperOrder.budget)} reserved`;
+      else if (paperOrder.status === 'open') {
+        const mark = paperOrder.mark;
+        const fresh = mark && Number.isFinite(Number(mark.bid)) && Date.now() / 1000 - mark.observed_at <= 45 && Date.now() / 1000 >= mark.observed_at;
+        valueText = fresh && paperOrder.cost_basis != null && paperOrder.estimated_pnl != null
+          ? `${paperOrder.quantity} units · Estimated sale value after fees ${money(Number(paperOrder.cost_basis) + Number(paperOrder.estimated_pnl))} · Bid updated ${new Date(mark.observed_at * 1000).toLocaleTimeString()}`
+          : `${paperOrder.quantity} units · Current position value unavailable (no fresh bid)`;
+      } else valueText = `No open position · ${paperOrder.quantity} units · ${status}`;
+      box.append(element('p', '', valueText));
+      const legend = element('div', 'chart-paper-legend', '');
+      paperLevels.forEach(level => {
+        const price = Number(level.value);
+        const outside = price > ceiling ? ' · above chart' : price < floor ? ' · below chart' : '';
+        legend.append(element('span', `chart-paper-key chart-paper-key-${level.type}`, `${level.label}: ${formatPrice(price)} USD${outside}`));
+      });
+      box.append(legend);
+      if (!['pending', 'entry_triggered', 'open'].includes(paperOrder.status)) box.append(element('p', '', 'Historical levels; this order is no longer active.'));
+      content.push(box);
+    }
     if (alert) {
       const location = alertPrice > ceiling ? ' · above the visible range (shown at top edge)' : alertPrice < floor ? ' · below the visible range (shown at bottom edge)' : '';
       const description = alert.historical ? alert.message : `Above ${formatPrice(alertPrice)} ${data.product_id.split('-')[1]} for ${alert.holdMinutes} min · ${alert.confirmation} · ${alert.status.replaceAll('_', ' ')}`;
@@ -177,8 +273,8 @@ async function loadHistory() {
   }
 }
 
-form.addEventListener('submit', event => { event.preventDefault(); selectedAlert = null; viewRevision++; lookup(input.value); });
-document.querySelectorAll('[data-pair]').forEach(button => button.addEventListener('click', () => { selectedAlert = null; viewRevision++; lookup(button.dataset.pair); }));
+form.addEventListener('submit', event => { event.preventDefault(); selectedAlert = null; selectedPaperOrder = null; paperSelectionRevision++; viewRevision++; lookup(input.value); });
+document.querySelectorAll('[data-pair]').forEach(button => button.addEventListener('click', () => { selectedAlert = null; selectedPaperOrder = null; paperSelectionRevision++; viewRevision++; lookup(button.dataset.pair); }));
 document.querySelectorAll('[data-window]').forEach(button => button.addEventListener('click', () => {
   viewRevision++;
   currentWindow = button.dataset.window;

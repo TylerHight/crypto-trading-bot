@@ -11,6 +11,7 @@ import kraken
 import watchlist
 import alerts
 import research_history
+import paper
 
 INSTRUCTIONS = """You are a crypto market assistant in a local application.
 Use the market tools for current quotes or price history; never invent prices.
@@ -34,20 +35,42 @@ if evidence is insufficient and explain gaps. Kraken matches are symbol-based on
 never claim a match proves token identity or availability in the user's jurisdiction.
 Candles are historical and the current candle can change. You may create local
 price monitors only when the user explicitly asks, choosing measurable rules and
-explaining every chosen threshold, duration and confirmation. Creating a monitor
+explaining every chosen threshold, duration and confirmation. Cancel monitors only
+when explicitly requested; use the list tool to identify the intended alert and ask
+which one if ambiguous. Creating a monitor
 does not place a trade or create a native Kraken alert. Do not claim to have
 accessed accounts or placed trades: those
 capabilities are not available. Explain uncertainty and do not promise returns.
 You can discuss trading ideas but avoid presenting speculation as fact."""
 
+INSTRUCTIONS += """
+The practice wallet uses simulated USD spot trades only. When the user explicitly
+requests a paper order, use the paper tools. A buy at or below a specified price
+is a buy limit. A buy triggered at or above a level is a buy stop-market, with a
+required maximum USD spend including fees. Attached exits are a stop-loss and/or
+take-profit bracket; when both are present they are OCO, one cancels the other.
+Ask for missing order parameters unless the user explicitly delegates them.
+Set simulated cash only on an explicit request to change the practice balance.
+Report order acceptance separately from execution. Cancel pending paper orders
+or close open paper positions only when explicitly requested. Use the wallet to
+verify the order ID. Never represent paper orders as real exchange orders."""
+INSTRUCTIONS += "\nUse query_paper_history to inspect past paper orders, fills, and state changes. Record the actual strategy and rationale when available, without inventing either. Older records may lack market context."
+
 TOOLS = [
+    {'type': 'function', 'name': 'get_paper_wallet', 'description': 'Read the practice USD wallet, reserved cash, open positions, pending orders, recent fills, fees and P&L.', 'parameters': {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'query_paper_history', 'description': 'Read past paper orders, fills with saved market depth, or order state events, including records older than the wallet summary. Baseline events and absent fill context indicate pre-migration records. Return up to 25 per page.', 'parameters': {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['orders', 'fills', 'events']}, 'order_id': {'type': ['integer', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['kind', 'order_id', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'set_paper_cash', 'description': 'Set the total simulated USD cash balance only when explicitly requested. The amount includes reserved cash. This records a cash adjustment and preserves orders, positions and trade history.', 'parameters': {'type': 'object', 'properties': {'amount': {'type': 'string', 'description': 'New total simulated USD cash as a decimal string, including reserved cash.'}}, 'required': ['amount'], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'place_paper_order', 'description': 'Submit a simulated USD spot buy, optionally with attached stop-loss and take-profit OCO exits. Only use on explicit user request. Limit buys at or below entry_price; stop_market triggers at or above it. Use decimal strings, base-asset quantity, and a maximum USD budget including fees for stop_market. Use null for unused budget and exits.',
+     'parameters': {'type': 'object', 'properties': {'product': {'type': 'string'}, 'quantity': {'type': 'string'}, 'entry_type': {'type': 'string', 'enum': ['limit', 'stop_market']}, 'entry_price': {'type': 'string'}, 'budget': {'type': ['string', 'null']}, 'stop_loss': {'type': ['string', 'null']}, 'take_profit': {'type': ['string', 'null']}, 'strategy': {'type': ['string', 'null'], 'description': 'Strategy name if known, otherwise null.'}, 'rationale': {'type': ['string', 'null'], 'description': 'Reason for this trade if known, otherwise null.'}}, 'required': ['product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'manage_paper_order', 'description': 'On explicit request, cancel a pending paper buy or request a market close of an open paper position. Use get_paper_wallet to identify its ID.', 'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}, 'action': {'type': 'string', 'enum': ['cancel', 'close']}}, 'required': ['id', 'action'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'query_watchlist_history', 'description': 'Read saved ranked research watchlist snapshots, methodology, sources, risks and timestamps. Baseline snapshots contain only the state available at migration. Times are Unix seconds UTC, start inclusive, end exclusive. Use null for missing bounds; page size up to 10.',
      'parameters': {'type': 'object', 'properties': {'start': {'type': ['number', 'null']}, 'end': {'type': ['number', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['start', 'end', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
-    {'type': 'function', 'name': 'query_alert_history', 'description': 'Read saved monitor creations, edits, cancellations and triggers with their parameters and rationale. Baseline records are the state at migration, not an original creation. Times are Unix seconds UTC, start inclusive, end exclusive. Use null for optional filters; page size up to 50.',
+    {'type': 'function', 'name': 'query_alert_history', 'description': 'Read saved monitor creations, edits, cancellations, triggers and hidden events with their parameters and rationale. Baseline records are the state at migration, not an original creation. Times are Unix seconds UTC, start inclusive, end exclusive. Use null for optional filters; page size up to 50.',
      'parameters': {'type': 'object', 'properties': {'alert_id': {'type': ['integer', 'null']}, 'product': {'type': ['string', 'null']}, 'start': {'type': ['number', 'null']}, 'end': {'type': ['number', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['alert_id', 'product', 'start', 'end', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'create_price_monitor', 'description': 'Create a one-shot local Kraken alert only when explicitly requested. Explain every chosen duration and confirmation. Confirmation: none = hold only; volume = latest 15 closed one-minute bars total traded volume above the mean of the preceding four 15-minute blocks (not buyer-only volume); momentum = latest close above close 15 minutes earlier; btc_recovery = BTC-USD latest close above close 60 minutes earlier (not broad-market proof). Combined options require every named condition. These are numerical proxies, not proof of trend. Monitoring only while app runs.',
      'parameters': {'type': 'object', 'properties': {'product': {'type': 'string'}, 'threshold': {'type': 'string'}, 'hold_minutes': {'type': 'integer'}, 'confirmation': {'type': 'string', 'enum': ['none', 'volume', 'momentum', 'btc_recovery', 'volume_momentum', 'volume_btc_recovery', 'volume_momentum_btc_recovery']}, 'rationale': {'type': 'string'}}, 'required': ['product', 'threshold', 'hold_minutes', 'confirmation', 'rationale'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'list_price_monitors', 'description': 'List local price monitors and recent triggered notifications.', 'parameters': {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'cancel_price_monitor', 'description': 'Cancel a specific active local price monitor only when explicitly requested. Use list_price_monitors to find its ID; clarify ambiguous requests. Cancelled alerts remain in history.', 'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}}, 'required': ['id'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'edit_price_monitor', 'description': 'Edit an existing active local price monitor when explicitly requested. Requires its ID and all replacement parameters. Uses the same confirmation values as create_price_monitor. Editing restarts the hold timer.',
      'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}, 'product': {'type': 'string'}, 'threshold': {'type': 'string'}, 'hold_minutes': {'type': 'integer'}, 'confirmation': {'type': 'string', 'enum': ['none', 'volume', 'momentum', 'btc_recovery', 'volume_momentum', 'volume_btc_recovery', 'volume_momentum_btc_recovery']}, 'rationale': {'type': 'string'}}, 'required': ['id', 'product', 'threshold', 'hold_minutes', 'confirmation', 'rationale'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'screen_kraken_markets', 'description': 'Screen the Kraken online spot pair catalog with optional substring and quote filters, sorted by 24h trades, change since UTC daily open, or symbol; returns pages of up to 100. An empty search and quote considers all pairs. Use for discovery and Kraken checks, not as a prediction.',
@@ -76,6 +99,18 @@ def run_tool(name, args):
     try:
         if not isinstance(args, dict):
             raise ValueError("Invalid tool arguments")
+        if name == 'get_paper_wallet':
+            return paper.snapshot()
+        if name == 'query_paper_history':
+            return paper.query_history(args.get('kind'), args.get('order_id'), args.get('limit'), args.get('offset'))
+        if name == 'set_paper_cash':
+            return paper.set_cash(args.get('amount'))
+        if name == 'place_paper_order':
+            if not {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit'} <= set(args) <= {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'}:
+                raise ValueError('Provide all paper order fields, with null for unused fields.')
+            return paper.place(**args)
+        if name == 'manage_paper_order':
+            return paper.manage(args.get('id'), args.get('action'))
         if name == 'query_watchlist_history':
             return research_history.watchlists(args.get('start'), args.get('end'), args.get('limit'), args.get('offset'))
         if name == 'query_alert_history':
@@ -84,6 +119,9 @@ def run_tool(name, args):
             return analysis_data.inventory()
         if name == 'list_price_monitors':
             return alerts.snapshot()
+        if name == 'cancel_price_monitor':
+            alerts.cancel(args.get('id'))
+            return {'cancelled': True, 'id': args['id'], 'note': 'The alert remains in history.'}
         if name == 'create_price_monitor':
             alert_id = alerts.create(args.get('product'), args.get('threshold'), args.get('hold_minutes'), args.get('confirmation'), args.get('rationale'))
             return {'created': True, 'id': alert_id, 'status': 'monitoring', 'note': 'Local one-shot alert; monitors only while the app is running. No order is placed.'}
@@ -106,7 +144,11 @@ def run_tool(name, args):
             return analysis_data.query(args.get("kind"), args["product"], args.get("granularity"),
                                        args.get("start"), args.get("end"), args.get("limit"), args.get('exchange'))
         return {"error": "Unknown tool"}
-    except ValueError:
+    except ValueError as error:
+        if name in ('place_paper_order', 'manage_paper_order', 'set_paper_cash', 'query_paper_history'):
+            return {'error': str(error)}
+        if name == 'cancel_price_monitor':
+            return {'error': 'Active alert not found; list monitors to check its ID and status.'}
         if name in ('query_watchlist_history', 'query_alert_history'):
             return {'error': 'Invalid history filters or page; check the requested bounds and limits.'}
         return {"error": "Could not retrieve this market. Check the pair and try again."}
@@ -131,7 +173,7 @@ def citation_links(output):
     return links
 
 
-def chat(messages, model=None, client=None):
+def chat(messages, model=None, client=None, tool_runner=None):
     if client is None:
         api_key = chatgpt_auth.access_token()
         try:
@@ -194,6 +236,6 @@ def chat(messages, model=None, client=None):
             except (ValueError, TypeError):
                 result = {"error": "Invalid tool arguments"}
             else:
-                result = run_tool(call.name.rsplit('.', 1)[-1], args)
+                result = (tool_runner or run_tool)(call.name.rsplit('.', 1)[-1], args)
             items.append({"type": "function_call_output", "call_id": call.call_id, "output": json.dumps(result)})
     raise RuntimeError("The assistant reached its lookup limit. Please narrow your question.")

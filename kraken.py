@@ -33,7 +33,8 @@ def catalog():
         name = pair.get('wsname', '')
         if pair.get('status') == 'online' and name.count('/') == 1:
             base, quote = name.split('/')
-            result.append({'key': key, 'pair': name, 'base': base, 'quote': quote})
+            result.append({'key': key, 'pair': name, 'base': base, 'quote': quote,
+                           **{field: pair[field] for field in ('lot_decimals', 'tick_size', 'ordermin', 'costmin') if field in pair}})
     return result, fetched, cached
 
 
@@ -112,6 +113,23 @@ def product_data(product):
                 'price': ticker['c'][0], 'source': 'Kraken', 'kraken_pair': pair['pair']}
         fetched = cache.put(key, data, fetched_at=ticker_fetched)
     return {**data, 'fetched_at': fetched, 'cached': bool(cached)}
+
+
+def paper_market(product):
+    """Fresh public trade price and displayed depth for a paper fill."""
+    _, pair = _pair(product)
+    observed = time.time()
+    snapshots = []
+    for endpoint, params in [('Ticker', {'pair': pair['key']}), ('Depth', {'pair': pair['key'], 'count': 25})]:
+        request = Request('https://api.kraken.com/0/public/' + endpoint + '?' + urlencode(params),
+                          headers={'Accept': 'application/json', 'Cache-Control': 'no-cache'})
+        with urlopen(request, timeout=8) as response:
+            body = json.load(response)
+        if body.get('error') or not body.get('result'):
+            raise ValueError('Kraken paper-trading market data is unavailable.')
+        snapshots.append(next(iter(body['result'].values())))
+    ticker, depth = snapshots
+    return observed, Decimal(ticker['c'][0]), depth['asks'], depth['bids']
 
 
 def history_data(product, window):

@@ -1,4 +1,5 @@
 const alertList = document.querySelector('#alert-list');
+const alertListStatus = document.querySelector('#alert-list-status');
 const alertEvents = document.querySelector('#alert-events');
 const alertForm = document.querySelector('#alert-form');
 const alertStatus = document.querySelector('#alert-form-status');
@@ -10,6 +11,11 @@ const alertRationale = document.querySelector('#alert-rationale');
 const alertSave = document.querySelector('#alert-save');
 const cancelEdit = document.querySelector('#alert-edit-cancel');
 const notificationButton = document.querySelector('#enable-notifications');
+const aiToggle = document.querySelector('#alert-ai-toggle');
+const aiJobs = document.querySelector('#alert-ai-jobs');
+const aiStatus = document.querySelector('#alert-ai-status');
+let aiEnabled = true;
+let aiRequestId = 0;
 const alertHistoryPanel = document.querySelector('#alert-history-panel');
 const alertHistoryList = document.querySelector('#alert-history-list');
 const alertHistoryMore = document.querySelector('#alert-history-more');
@@ -48,6 +54,43 @@ const confirmationLabels = {
 function alertNode(tag, className, content) {
   const node = document.createElement(tag); node.className = className; node.textContent = content; return node;
 }
+
+async function refreshAlertAutomation(body) {
+  const requestId = ++aiRequestId;
+  try {
+    const options = body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {};
+    const response = await fetch('/api/alert-automation', options);
+    if (!response.ok) throw new Error('Unable to update assistant automation.');
+    const data = await response.json();
+    if (requestId !== aiRequestId) return;
+    aiEnabled = data.enabled;
+    aiToggle.textContent = aiEnabled ? 'Pause automation' : 'Resume automation';
+    aiStatus.textContent = aiEnabled ? 'Enabled for new alerts.' : 'Paused. Pending work waits until resumed.';
+    aiJobs.replaceChildren();
+    if (!data.jobs.length) aiJobs.append(alertNode('p', 'alert-intro', 'No automatic reviews yet.'));
+    data.jobs.forEach(job => {
+      const row = alertNode('div', 'alert-history-row', '');
+      row.append(alertNode('strong', '', `${job.product} · ${job.status.replaceAll('_', ' ')}${job.order_id ? ` · Paper order #${job.order_id}` : ''}`));
+      row.append(alertNode('p', '', `Triggered ${new Date(job.triggered_at * 1000).toLocaleString()}${job.error ? ` · ${job.error}` : ''}`));
+      const actions = alertNode('div', 'alert-actions', '');
+      if (job.status !== 'pending') {
+        const open = alertNode('button', 'alert-button', 'Open conversation'); open.type = 'button';
+        open.addEventListener('click', () => window.dispatchEvent(new CustomEvent('open-assistant-conversation', {detail: job.conversation_id})));
+        actions.append(open);
+      }
+      if (job.status === 'failed') {
+        const retry = alertNode('button', 'alert-button', 'Retry'); retry.type = 'button';
+        retry.addEventListener('click', () => refreshAlertAutomation({action: 'retry', event_id: job.event_id}));
+        actions.append(retry);
+      }
+      row.append(actions); aiJobs.append(row);
+    });
+  } catch {
+    if (requestId === aiRequestId) aiStatus.textContent = 'Unable to load assistant automation.';
+  }
+}
+aiToggle.addEventListener('click', () => refreshAlertAutomation({action: 'set', enabled: !aiEnabled}));
+document.querySelector('#alert-ai-refresh').addEventListener('click', () => refreshAlertAutomation());
 
 function statusBadge(status, historical = false) {
   const labels = {monitoring: 'Active', triggered: 'Triggered', cancelled: 'Cancelled', data_unavailable: 'Data unavailable'};
@@ -200,9 +243,8 @@ function renderAlertRules() {
     const filtered = latestAlertRules.filter(rule => rule.product.includes(market) && (status === 'all' || rule.status === status));
     alertList.replaceChildren();
     alertEvents.replaceChildren();
-    const events = (status === 'all' || status === 'triggered') ? latestAlertEvents.filter(event => event.product.includes(market)).slice(0, 10) : [];
+    const events = (status === 'all' || status === 'triggered') ? latestAlertEvents.filter(event => !event.hidden && event.product.includes(market)).slice(0, 10) : [];
     if (events.length) {
-      alertEvents.append(alertNode('p', '', 'RECENT TRIGGERS'));
       events.forEach(event => {
         const row = alertNode('p', '', `${new Date(event.triggered_at * 1000).toLocaleString()} · `);
         const pair = alertNode('button', 'market-link alert-market', event.product);
@@ -212,7 +254,7 @@ function renderAlertRules() {
         row.append(pair, document.createTextNode(` · ${event.message}`));
         alertEvents.append(row);
       });
-    }
+    } else alertEvents.append(alertNode('p', '', 'No recent triggers match these filters.'));
     if (!filtered.length) alertList.append(alertNode('p', 'alert-intro', latestAlertRules.length ? 'No alerts match these filters.' : 'No monitors yet. Ask the assistant to set one, or create one below.'));
     filtered.forEach(rule => {
       const row = alertNode('div', 'alert-row', ''), text = alertNode('div', '', ''), actions = alertNode('div', 'alert-row-actions', '');
@@ -229,8 +271,12 @@ function renderAlertRules() {
       if (['monitoring', 'data_unavailable'].includes(rule.status)) {
         const edit = alertNode('button', 'alert-button', 'Edit'); edit.type = 'button'; edit.addEventListener('click', () => beginEdit(rule));
         const cancel = alertNode('button', 'alert-button', 'Cancel'); cancel.type = 'button';
-        cancel.addEventListener('click', async () => { try { await changeAlert({action: 'cancel', id: rule.id}); await refreshAlerts(); if (alertHistoryPanel.open) loadAlertHistory(); } catch (error) { alertStatus.textContent = error.message; } });
+        cancel.addEventListener('click', async () => { try { await changeAlert({action: 'cancel', id: rule.id}); alertListStatus.textContent = 'Alert cancelled.'; await refreshAlerts(); if (alertHistoryPanel.open) loadAlertHistory(); } catch (error) { alertListStatus.textContent = error.message; } });
         actions.append(edit, cancel);
+      } else if (rule.status === 'triggered') {
+        const hide = alertNode('button', 'alert-button', 'Move to history'); hide.type = 'button';
+        hide.addEventListener('click', async () => { try { await changeAlert({action: 'hide', id: rule.id}); alertListStatus.textContent = 'Triggered alert moved to history.'; await refreshAlerts(); if (alertHistoryPanel.open) loadAlertHistory(); } catch (error) { alertListStatus.textContent = error.message; } });
+        actions.append(hide);
       }
       row.append(text, actions); alertList.append(row);
     });
@@ -260,4 +306,6 @@ notificationButton.addEventListener('click', async () => {
 window.addEventListener('alerts-updated', () => { refreshAlerts(); if (alertHistoryPanel.open) loadAlertHistory(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAlerts(); });
 refreshAlerts();
+refreshAlertAutomation();
 setInterval(refreshAlerts, 15000);
+setInterval(() => { if (!document.hidden) refreshAlertAutomation(); }, 15000);

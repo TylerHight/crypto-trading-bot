@@ -62,6 +62,14 @@ async function loadConversation(id) {
   } finally { if (generation === chatGeneration) chatSend.disabled = false; }
 }
 
+window.addEventListener('open-assistant-conversation', async event => {
+  if (typeof event.detail !== 'string') return;
+  setChatOpen(true);
+  chatTab.click();
+  try { await refreshHistory(event.detail); await loadConversation(event.detail); }
+  catch { chatStatus.textContent = 'Could not load the automatic review.'; }
+});
+
 chatHistory.addEventListener('change', () => {
   if (chatHistory.value) loadConversation(chatHistory.value);
   else newChatButton.click();
@@ -109,6 +117,9 @@ async function refreshConnection() {
     modelSelect.disabled = !catalog.models.length;
     const preferred = current || preference.model;
     if (catalog.models.some(model => model.id === preferred)) modelSelect.value = preferred;
+    if (modelSelect.value && modelSelect.value !== preference.model) {
+      modelPreferenceRequest({action: 'save_model', model: modelSelect.value}).catch(() => { chatStatus.textContent = 'Could not save your model selection.'; });
+    }
     if (!catalog.models.length) { const option = document.createElement('option'); option.value = ''; option.textContent = 'No models available'; modelSelect.append(option); settingsMessage.textContent = 'No models are available for this account.'; }
   } else { modelSelect.replaceChildren(); const option = document.createElement('option'); option.value = ''; option.textContent = 'Connect in Settings to load models'; modelSelect.append(option); modelSelect.disabled = true; }
   return data;
@@ -292,6 +303,19 @@ function addChatMessage(role, content) {
   chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
+function chatRequestMessages(history, content, model, id) {
+  const messages = history.slice(-18).map(message => {
+    if (message.role !== 'assistant' || message.content.length <= 29900) return message;
+    const characters = Array.from(message.content);
+    if (characters.length <= 29900) return message;
+    return {role: message.role, content: `${characters.slice(0, 14900).join('')}\n[Earlier response shortened for context.]\n${characters.slice(-14900).join('')}`};
+  });
+  messages.push({role: 'user', content});
+  const size = () => new TextEncoder().encode(JSON.stringify({messages, model, conversation_id: id})).length;
+  while (messages.length > 1 && size() > 200000) messages.shift();
+  return messages;
+}
+
 chatForm.addEventListener('submit', async event => {
   event.preventDefault();
   const content = chatInput.value.trim();
@@ -301,7 +325,7 @@ chatForm.addEventListener('submit', async event => {
     return;
   }
   const generation = ++chatGeneration;
-  const messages = [...conversation.slice(-18), {role: 'user', content}];
+  const messages = chatRequestMessages(conversation, content, modelSelect.value, conversationId);
   if (chatMessages.querySelector('.chat-welcome')) chatMessages.replaceChildren();
   addChatMessage('user', content);
   chatInput.value = '';
@@ -322,15 +346,17 @@ chatForm.addEventListener('submit', async event => {
     const data = await response.json();
     if (!response.ok) {
       if (data.user_message_saved) {
-        conversation = messages;
+        conversation = [...conversation, {role: 'user', content}];
         try { await refreshHistory(conversationId); } catch { /* The saved message remains in the database. */ }
+      } else if (generation === chatGeneration && !chatInput.value) {
+        chatInput.value = content;
       }
       throw new Error(data.error || 'Chat is unavailable.');
     }
     if (generation !== chatGeneration) return;
     waiting.remove();
     addChatMessage('assistant', data.reply);
-    conversation = [...messages, {role: 'assistant', content: data.reply}];
+    conversation = [...conversation, {role: 'user', content}, {role: 'assistant', content: data.reply}];
     try { await refreshHistory(conversationId); } catch { addChatMessage('error', 'The reply was saved, but the conversation list could not be refreshed.'); }
   } catch (error) {
     if (generation === chatGeneration) addChatMessage('error', error.message || 'Could not reach the local server.');
@@ -338,6 +364,7 @@ chatForm.addEventListener('submit', async event => {
     waiting.remove();
     window.dispatchEvent(new Event('watchlist-updated'));
     window.dispatchEvent(new Event('alerts-updated'));
+    window.dispatchEvent(new Event('paper-updated'));
     if (generation === chatGeneration) { chatSend.disabled = false; chatHistory.disabled = false; newChatButton.disabled = false; chatStatus.textContent = 'Using ChatGPT plan. Manage usage in ChatGPT settings.'; }
   }
 });
