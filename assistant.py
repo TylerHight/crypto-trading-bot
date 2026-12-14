@@ -9,12 +9,16 @@ import chatgpt_auth
 import prompt_settings
 import kraken
 import watchlist
+import alerts
+import research_history
 
 INSTRUCTIONS = """You are a crypto market assistant in a local application.
 Use the market tools for current quotes or price history; never invent prices.
 Use the stored-data tools to inspect locally collected history. Check availability
 before assuming a series exists. Stored data may have gaps, be stale or truncated;
-do not claim continuous coverage. Unix timestamps are in UTC. For current prices,
+do not claim continuous coverage. Use the research and alert history tools when asked
+about past watchlists or alert changes. Baseline records show only the state available
+at migration, not earlier versions. Unix timestamps are in UTC. For current prices,
 use the market price tool instead of assuming database observations are current.
 Prefer Kraken for market discovery, prices, history, and stored-data queries.
 For broad research, search the web for candidates beyond Kraken as well. Never say a
@@ -28,12 +32,24 @@ When asked to produce or update a top watchlist, research first, then call
 update_research_watchlist with up to 10 distinct candidates and citations. Supply fewer
 if evidence is insufficient and explain gaps. Kraken matches are symbol-based only;
 never claim a match proves token identity or availability in the user's jurisdiction.
-Candles are historical and the current candle can change. Do not claim to have
-created alerts, accessed accounts, or placed trades: those
+Candles are historical and the current candle can change. You may create local
+price monitors only when the user explicitly asks, choosing measurable rules and
+explaining every chosen threshold, duration and confirmation. Creating a monitor
+does not place a trade or create a native Kraken alert. Do not claim to have
+accessed accounts or placed trades: those
 capabilities are not available. Explain uncertainty and do not promise returns.
 You can discuss trading ideas but avoid presenting speculation as fact."""
 
 TOOLS = [
+    {'type': 'function', 'name': 'query_watchlist_history', 'description': 'Read saved ranked research watchlist snapshots, methodology, sources, risks and timestamps. Baseline snapshots contain only the state available at migration. Times are Unix seconds UTC, start inclusive, end exclusive. Use null for missing bounds; page size up to 10.',
+     'parameters': {'type': 'object', 'properties': {'start': {'type': ['number', 'null']}, 'end': {'type': ['number', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['start', 'end', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'query_alert_history', 'description': 'Read saved monitor creations, edits, cancellations and triggers with their parameters and rationale. Baseline records are the state at migration, not an original creation. Times are Unix seconds UTC, start inclusive, end exclusive. Use null for optional filters; page size up to 50.',
+     'parameters': {'type': 'object', 'properties': {'alert_id': {'type': ['integer', 'null']}, 'product': {'type': ['string', 'null']}, 'start': {'type': ['number', 'null']}, 'end': {'type': ['number', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['alert_id', 'product', 'start', 'end', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'create_price_monitor', 'description': 'Create a one-shot local Kraken alert only when explicitly requested. Explain every chosen duration and confirmation. Confirmation: none = hold only; volume = latest 15 closed one-minute bars total traded volume above the mean of the preceding four 15-minute blocks (not buyer-only volume); momentum = latest close above close 15 minutes earlier; btc_recovery = BTC-USD latest close above close 60 minutes earlier (not broad-market proof). Combined options require every named condition. These are numerical proxies, not proof of trend. Monitoring only while app runs.',
+     'parameters': {'type': 'object', 'properties': {'product': {'type': 'string'}, 'threshold': {'type': 'string'}, 'hold_minutes': {'type': 'integer'}, 'confirmation': {'type': 'string', 'enum': ['none', 'volume', 'momentum', 'btc_recovery', 'volume_momentum', 'volume_btc_recovery', 'volume_momentum_btc_recovery']}, 'rationale': {'type': 'string'}}, 'required': ['product', 'threshold', 'hold_minutes', 'confirmation', 'rationale'], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'list_price_monitors', 'description': 'List local price monitors and recent triggered notifications.', 'parameters': {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False}, 'strict': True},
+    {'type': 'function', 'name': 'edit_price_monitor', 'description': 'Edit an existing active local price monitor when explicitly requested. Requires its ID and all replacement parameters. Uses the same confirmation values as create_price_monitor. Editing restarts the hold timer.',
+     'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}, 'product': {'type': 'string'}, 'threshold': {'type': 'string'}, 'hold_minutes': {'type': 'integer'}, 'confirmation': {'type': 'string', 'enum': ['none', 'volume', 'momentum', 'btc_recovery', 'volume_momentum', 'volume_btc_recovery', 'volume_momentum_btc_recovery']}, 'rationale': {'type': 'string'}}, 'required': ['id', 'product', 'threshold', 'hold_minutes', 'confirmation', 'rationale'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'screen_kraken_markets', 'description': 'Screen the Kraken online spot pair catalog with optional substring and quote filters, sorted by 24h trades, change since UTC daily open, or symbol; returns pages of up to 100. An empty search and quote considers all pairs. Use for discovery and Kraken checks, not as a prediction.',
      'parameters': {'type': 'object', 'properties': {'search': {'type': 'string'}, 'quote': {'type': 'string'}, 'sort': {'type': 'string', 'enum': ['trades', 'change', 'symbol']}, 'offset': {'type': 'integer'}, 'limit': {'type': 'integer'}}, 'required': ['search', 'quote', 'sort', 'offset', 'limit'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'update_research_watchlist', 'description': 'Update the on-screen research watchlist after research. Supply up to ten distinct candidates in rank order. Sources must be real URLs found in research; use an empty list when none. This is informational, not an order.',
@@ -60,8 +76,20 @@ def run_tool(name, args):
     try:
         if not isinstance(args, dict):
             raise ValueError("Invalid tool arguments")
+        if name == 'query_watchlist_history':
+            return research_history.watchlists(args.get('start'), args.get('end'), args.get('limit'), args.get('offset'))
+        if name == 'query_alert_history':
+            return research_history.alert_changes(args.get('alert_id'), args.get('product'), args.get('start'), args.get('end'), args.get('limit'), args.get('offset'))
         if name == "list_stored_market_data":
             return analysis_data.inventory()
+        if name == 'list_price_monitors':
+            return alerts.snapshot()
+        if name == 'create_price_monitor':
+            alert_id = alerts.create(args.get('product'), args.get('threshold'), args.get('hold_minutes'), args.get('confirmation'), args.get('rationale'))
+            return {'created': True, 'id': alert_id, 'status': 'monitoring', 'note': 'Local one-shot alert; monitors only while the app is running. No order is placed.'}
+        if name == 'edit_price_monitor':
+            alerts.edit(args.get('id'), args.get('product'), args.get('threshold'), args.get('hold_minutes'), args.get('confirmation'), args.get('rationale'))
+            return {'updated': True, 'id': args['id'], 'note': 'The hold timer restarts after an edit.'}
         if name == 'screen_kraken_markets':
             return kraken.screen(args.get('search'), args.get('quote'), args.get('sort'), args.get('offset'), args.get('limit'))
         if name == 'update_research_watchlist':
@@ -78,7 +106,11 @@ def run_tool(name, args):
             return analysis_data.query(args.get("kind"), args["product"], args.get("granularity"),
                                        args.get("start"), args.get("end"), args.get("limit"), args.get('exchange'))
         return {"error": "Unknown tool"}
-    except (ValueError, HTTPError, URLError, TimeoutError, OSError, KeyError):
+    except ValueError:
+        if name in ('query_watchlist_history', 'query_alert_history'):
+            return {'error': 'Invalid history filters or page; check the requested bounds and limits.'}
+        return {"error": "Could not retrieve this market. Check the pair and try again."}
+    except (HTTPError, URLError, TimeoutError, OSError, KeyError):
         return {"error": "Could not retrieve this market. Check the pair and try again."}
 
 

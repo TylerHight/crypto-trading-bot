@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 
 import cache
 import conversations
+import alerts
 from app import Handler
 
 
@@ -48,6 +49,45 @@ class ConversationTests(unittest.TestCase):
             self.post('/api/chat', {'conversation_id': first, 'model': 'model-a', 'messages': messages + [{'role': 'user', 'content': 'Follow-up'}]})
         self.assertEqual(len(conversations.load(first)), 4)
         self.assertEqual(len(conversations.load(second)), 2)
+
+    def test_alert_history_endpoint_and_pagination(self):
+        with patch('alerts.kraken._pair', return_value=('BTC-USD', {'key': 'XXBTZUSD'})):
+            for i in range(22):
+                alerts.create('BTC-USD', str(100 + i), 15, 'none', 'Test')
+        alerts.cancel(1)
+        with urlopen(self.base + '/api/alert-history', timeout=5) as response:
+            first = json.load(response)
+        self.assertEqual(len(first['changes']), 20)
+        self.assertEqual(first['next_offset'], 20)
+        with urlopen(self.base + '/api/alert-history?offset=20', timeout=5) as response:
+            second = json.load(response)
+        self.assertEqual(len(second['changes']), 3)
+        self.assertIsNone(second['next_offset'])
+        with urlopen(self.base + '/api/alert-history?product=btc&action=cancelled', timeout=5) as response:
+            filtered = json.load(response)
+        self.assertEqual([(item['alert_id'], item['action']) for item in filtered['changes']], [(1, 'cancelled')])
+        with urlopen(self.base + '/api/alert-history?product=ETH', timeout=5) as response:
+            self.assertEqual(json.load(response)['changes'], [])
+        with self.assertRaises(HTTPError) as error:
+            urlopen(self.base + '/api/alert-history?action=unknown', timeout=5)
+        self.assertEqual(error.exception.code, 400)
+        with self.assertRaises(HTTPError) as error:
+            urlopen(self.base + '/api/alert-history?offset=-1', timeout=5)
+        self.assertEqual(error.exception.code, 400)
+
+    def test_email_settings_and_test_require_local_post(self):
+        with patch('email_notifications.keyring.set_password'):
+            settings = self.post('/api/alert-email', {'action': 'save', 'sender': 'sender@gmail.com', 'recipient': 'recipient@example.com', 'password': 'secret'})
+        self.assertTrue(settings['enabled'])
+        self.assertNotIn('secret', json.dumps(settings))
+        with patch('email_notifications._send') as send:
+            self.assertTrue(self.post('/api/alert-email', {'action': 'test'})['sent'])
+        send.assert_called_once()
+        self.assertFalse(self.post('/api/alert-email', {'action': 'disable'})['enabled'])
+        req = Request(self.base + '/api/alert-email', data=b'{"action":"test"}', headers={'Content-Type': 'application/json', 'Origin': 'http://attacker.invalid'})
+        with self.assertRaises(HTTPError) as error:
+            urlopen(req, timeout=5)
+        self.assertEqual(error.exception.code, 403)
 
     def test_missing_or_invalid_conversation(self):
         with self.assertRaises(ValueError): conversations.valid_id('bad-id')

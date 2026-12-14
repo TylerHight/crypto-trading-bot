@@ -7,6 +7,7 @@ let currentProduct = '';
 let currentWindow = '24h';
 let viewRevision = 0;
 let viewSave = Promise.resolve();
+let selectedAlert = null;
 const history = document.querySelector('#history');
 const marketViewStatus = document.querySelector('#market-view-status');
 
@@ -28,6 +29,40 @@ function element(tag, className, text) {
   node.textContent = text;
   return node;
 }
+
+function setWidgetOpen(button, open) {
+  document.getElementById(button.getAttribute('aria-controls')).hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+  button.textContent = open ? 'Collapse' : 'Expand';
+}
+
+document.querySelectorAll('.collapse-button').forEach(button => {
+  button.addEventListener('click', () => setWidgetOpen(button, button.getAttribute('aria-expanded') !== 'true'));
+});
+
+window.addEventListener('select-market', event => {
+  const product = event.detail && event.detail.product;
+  if (typeof product !== 'string' || !/^[A-Z0-9]+-[A-Z0-9]+$/.test(product)) return;
+  const alert = event.detail.alert;
+  selectedAlert = alert && alert.product === product && Number.isFinite(Number(alert.threshold)) && Number(alert.threshold) > 0 ? alert : null;
+  setWidgetOpen(document.querySelector('[aria-controls="market-history-content"]'), true);
+  viewRevision++;
+  lookup(product);
+  const target = document.querySelector('#market-history');
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  target.scrollIntoView({behavior: reduceMotion ? 'auto' : 'smooth', block: 'start'});
+  document.querySelector('#market-history-title').focus({preventScroll: true});
+});
+
+window.addEventListener('alert-rules-refreshed', event => {
+  if (!selectedAlert || selectedAlert.historical || !Array.isArray(event.detail)) return;
+  const updated = event.detail.find(rule => rule.id === selectedAlert.id);
+  const next = updated && updated.product === selectedAlert.product ? updated : null;
+  if (JSON.stringify(next) !== JSON.stringify(selectedAlert)) {
+    selectedAlert = next;
+    if (currentProduct) loadHistory();
+  }
+});
 
 function display(data) {
   result.replaceChildren();
@@ -74,6 +109,10 @@ async function loadHistory() {
     const first = points[0].time, last = points[points.length - 1].time;
     const span = max - min || Math.abs(max) * 0.01 || 1;
     const floor = min - span * 0.08, ceiling = max + span * 0.08;
+    const alert = selectedAlert && selectedAlert.product === data.product_id ? selectedAlert : null;
+    const alertPrice = alert ? Number(alert.threshold) : null;
+    const holdMinutes = alert && !alert.historical ? Number(alert.holdMinutes) : 0;
+    const holdStart = Number.isFinite(holdMinutes) && holdMinutes > 0 ? last - holdMinutes * 60 : null;
     const x = p => (p.time - first) / (last - first || 1) * 1000;
     const y = p => 250 - (p.price - floor) / (ceiling - floor) * 250;
     const formatPrice = value => new Intl.NumberFormat(undefined, {maximumFractionDigits: 8}).format(value);
@@ -86,9 +125,23 @@ async function loadHistory() {
     svg.setAttribute('viewBox', '0 0 1000 250');
     svg.setAttribute('preserveAspectRatio', 'none');
     svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', `${data.product_id} candle closing prices for ${data.window}; low ${formatPrice(min)}, high ${formatPrice(max)}. Use the slider below to inspect values.`);
+    svg.setAttribute('aria-label', `${data.product_id} candle closing prices for ${data.window}; low ${formatPrice(min)}, high ${formatPrice(max)}.${alert ? ` Alert threshold ${formatPrice(alertPrice)}.` : ''}${holdStart !== null ? ` The ${holdMinutes}-minute hold interval ends at the latest displayed candle timestamp; it does not show alert progress.` : ''} Use the slider below to inspect values.`);
     const ns = 'http://www.w3.org/2000/svg';
     [0, 125, 250].forEach(pos => { const grid = document.createElementNS(ns, 'line'); grid.setAttribute('x1', '0'); grid.setAttribute('x2', '1000'); grid.setAttribute('y1', pos); grid.setAttribute('y2', pos); grid.setAttribute('class', 'chart-grid'); grid.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(grid); });
+    if (holdStart !== null) {
+      const holdX = x({time: Math.max(first, holdStart)});
+      if (holdStart >= first) {
+        const holdLine = document.createElementNS(ns, 'line');
+        holdLine.setAttribute('x1', holdX); holdLine.setAttribute('x2', holdX); holdLine.setAttribute('y1', '0'); holdLine.setAttribute('y2', '250');
+        holdLine.setAttribute('class', 'chart-hold-line'); holdLine.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(holdLine);
+      }
+    }
+    if (alert) {
+      const alertLine = document.createElementNS(ns, 'line');
+      const position = Math.max(0, Math.min(250, y({price: alertPrice})));
+      alertLine.setAttribute('x1', '0'); alertLine.setAttribute('x2', '1000'); alertLine.setAttribute('y1', position); alertLine.setAttribute('y2', position);
+      alertLine.setAttribute('class', 'chart-alert-line'); alertLine.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(alertLine);
+    }
     const intervals = {'ONE_MINUTE': 60, 'FIVE_MINUTE': 300, 'ONE_HOUR': 3600};
     const line = document.createElementNS(ns, 'path');
     line.setAttribute('d', points.map((p, i) => `${i === 0 || p.time - points[i - 1].time > intervals[data.granularity] * 1.5 ? 'M' : 'L'}${x(p)},${y(p)}`).join(' '));
@@ -109,7 +162,14 @@ async function loadHistory() {
     plot.append(svg); chart.append(axis, plot);
     const dates = element('div', 'chart-dates', ''); [first, (first + last) / 2, last].forEach(value => dates.append(element('span', '', formatTime(value))));
     const freshness = element('div', 'history-meta', `Fetched ${new Date(data.fetched_at * 1000).toLocaleTimeString()}${data.cached ? ' · cached' : ''} · ${data.granularity.toLowerCase().replaceAll('_', ' ')} candles`);
-    history.replaceChildren(readout, chart, dates, slider, element('div', 'chart-hint', 'Move over the chart or use the slider to inspect a candle.'), freshness);
+    const content = [readout];
+    if (alert) {
+      const location = alertPrice > ceiling ? ' · above the visible range (shown at top edge)' : alertPrice < floor ? ' · below the visible range (shown at bottom edge)' : '';
+      const description = alert.historical ? alert.message : `Above ${formatPrice(alertPrice)} ${data.product_id.split('-')[1]} for ${alert.holdMinutes} min · ${alert.confirmation} · ${alert.status.replaceAll('_', ' ')}`;
+      content.push(element('div', 'chart-alert', `${alert.historical ? (alert.label || 'Triggered alert') : 'Selected alert'}: ${description}${location}`));
+      if (holdStart !== null) content.push(element('div', 'chart-hold-caption', `${holdMinutes}-minute hold interval ending at the latest displayed candle timestamp${holdStart < first ? ' (start is before the visible range)' : '; vertical line marks its start'}. Illustration only, not alert progress.`));
+    }
+    history.replaceChildren(...content, chart, dates, slider, element('div', 'chart-hint', 'Move over the chart or use the slider to inspect a candle.'), freshness);
   } catch (error) {
     if (id === historyRequestId) history.replaceChildren(element('div', 'empty error', error.message || 'Unable to retrieve price history.'));
   } finally {
@@ -117,8 +177,8 @@ async function loadHistory() {
   }
 }
 
-form.addEventListener('submit', event => { event.preventDefault(); viewRevision++; lookup(input.value); });
-document.querySelectorAll('[data-pair]').forEach(button => button.addEventListener('click', () => { viewRevision++; lookup(button.dataset.pair); }));
+form.addEventListener('submit', event => { event.preventDefault(); selectedAlert = null; viewRevision++; lookup(input.value); });
+document.querySelectorAll('[data-pair]').forEach(button => button.addEventListener('click', () => { selectedAlert = null; viewRevision++; lookup(button.dataset.pair); }));
 document.querySelectorAll('[data-window]').forEach(button => button.addEventListener('click', () => {
   viewRevision++;
   currentWindow = button.dataset.window;

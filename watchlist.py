@@ -42,4 +42,5 @@ def update_watchlist(items, methodology):
               'kraken_catalog_fetched_at': pairs_time}
     with closing(cache.connect()) as db, db:
         db.execute('INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)', ('research_watchlist', json.dumps(result)))
+        cache.store_watchlist_snapshot(db, result, result['updated_at'], 'update')
     return result

@@ -337,6 +337,7 @@ chatForm.addEventListener('submit', async event => {
   } finally {
     waiting.remove();
     window.dispatchEvent(new Event('watchlist-updated'));
+    window.dispatchEvent(new Event('alerts-updated'));
     if (generation === chatGeneration) { chatSend.disabled = false; chatHistory.disabled = false; newChatButton.disabled = false; chatStatus.textContent = 'Using ChatGPT plan. Manage usage in ChatGPT settings.'; }
   }
 });

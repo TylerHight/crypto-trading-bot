@@ -15,6 +15,9 @@ import prompt_settings
 import watchlist
 import kraken
 import view_settings
+import alerts
+import research_history
+import email_notifications
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -26,6 +29,7 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/vendor/purify.min.js": ("vendor/purify.min.js", "text/javascript; charset=utf-8"),
           "/chat.js": ("chat.js", "text/javascript; charset=utf-8"),
           "/watchlist.js": ("watchlist.js", "text/javascript; charset=utf-8"),
+          "/alerts.js": ("alerts.js", "text/javascript; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8")}
 
 
@@ -50,6 +54,18 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/watchlist':
             self.json_response(200, {'watchlist': watchlist.get_watchlist()})
             return
+        if url.path == '/api/alerts':
+            self.json_response(200, alerts.snapshot())
+            return
+        if url.path == '/api/alert-history':
+            try:
+                params = parse_qs(url.query)
+                offset = int(params.get('offset', ['0'])[0])
+                self.json_response(200, research_history.alert_changes(limit=20, offset=offset,
+                    product_contains=params.get('product', [None])[0], action=params.get('action', [None])[0]))
+            except (ValueError, TypeError):
+                self.json_response(400, {'error': 'Invalid alert history page.'})
+            return
         if url.path not in ("/api/product", "/api/history"):
             self.json_response(404, {"error": "Not found"})
             return
@@ -72,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(502, {"error": "Could not reach Kraken. Please try again."})
 
     def do_POST(self):
-        if self.path not in ("/api/chat", "/api/chatgpt", "/api/conversations", "/api/prompt", "/api/view-settings"):
+        if self.path not in ("/api/chat", "/api/chatgpt", "/api/conversations", "/api/prompt", "/api/view-settings", "/api/alerts", "/api/alert-email"):
             self.json_response(404, {"error": "Not found"})
             return
         host = self.headers.get("Host", "")
@@ -89,6 +105,38 @@ class Handler(BaseHTTPRequestHandler):
             if length <= 0 or length > 240000:
                 raise ValueError("Chat request is too large or empty.")
             body = json.loads(self.rfile.read(length))
+            if self.path == '/api/alert-email':
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid request.')
+                if body.get('action') == 'status' and set(body) == {'action'}:
+                    result = email_notifications.status()
+                elif body.get('action') == 'save' and set(body) == {'action', 'sender', 'recipient', 'password'}:
+                    result = email_notifications.save(body['sender'], body['recipient'], body['password'])
+                elif body.get('action') == 'disable' and set(body) == {'action'}:
+                    result = email_notifications.disable()
+                elif body.get('action') == 'test' and set(body) == {'action'}:
+                    result = email_notifications.send_test()
+                elif body.get('action') == 'retry' and set(body) == {'action'}:
+                    result = email_notifications.retry_failed()
+                else:
+                    raise ValueError('Invalid request.')
+                self.json_response(200, result)
+                return
+            if self.path == '/api/alerts':
+                if not isinstance(body, dict):
+                    raise ValueError('Invalid alert request')
+                if body.get('action') == 'create' and set(body) == {'action', 'product', 'threshold', 'hold_minutes', 'confirmation', 'rationale'}:
+                    ident = alerts.create(body['product'], body['threshold'], body['hold_minutes'], body['confirmation'], body['rationale'])
+                    self.json_response(200, {'id': ident})
+                elif body.get('action') == 'edit' and set(body) == {'action', 'id', 'product', 'threshold', 'hold_minutes', 'confirmation', 'rationale'}:
+                    alerts.edit(body['id'], body['product'], body['threshold'], body['hold_minutes'], body['confirmation'], body['rationale'])
+                    self.json_response(200, {'updated': True})
+                elif body.get('action') == 'cancel' and set(body) == {'action', 'id'}:
+                    alerts.cancel(body['id'])
+                    self.json_response(200, {'cancelled': True})
+                else:
+                    raise ValueError('Invalid alert request')
+                return
             if self.path == '/api/view-settings':
                 if not isinstance(body, dict):
                     raise ValueError('Invalid request')
@@ -158,8 +206,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(200, {"reply": reply, 'conversation_id': conversation_id})
         except LookupError:
             self.json_response(404, {'error': 'Conversation not found.'})
-        except (ValueError, TypeError, AttributeError, UnicodeDecodeError):
-            self.json_response(400, {"error": "Invalid chat request.", 'user_message_saved': user_message_saved})
+        except (ValueError, TypeError, AttributeError, UnicodeDecodeError) as error:
+            message = str(error) if self.path in ('/api/alerts', '/api/alert-email') and isinstance(error, ValueError) else 'Invalid request.'
+            self.json_response(400, {"error": message, 'user_message_saved': user_message_saved})
         except RuntimeError as error:
             self.json_response(503, {"error": str(error), 'user_message_saved': user_message_saved})
         except Exception:
@@ -171,6 +220,8 @@ if __name__ == "__main__":
     server = ThreadingHTTPServer(("127.0.0.1", 8000), Handler)
     print("Open http://127.0.0.1:8000 (press Ctrl+C to stop)", flush=True)
     try:
+        alerts.start_worker()
+        email_notifications.start_worker()
         server.serve_forever()
     except KeyboardInterrupt:
         pass

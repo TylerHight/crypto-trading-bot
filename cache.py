@@ -55,6 +55,25 @@ def _store_data(db, key, payload, fetched_at):
             WHERE excluded.fetched_at >= candles.fetched_at""", rows)
 
 
+def store_watchlist_snapshot(db, watchlist, recorded_at, origin):
+    cursor = db.execute('''INSERT INTO watchlist_history
+        (recorded_at, updated_at, methodology, kraken_catalog_fetched_at, origin)
+        VALUES (?, ?, ?, ?, ?)''', (recorded_at, watchlist.get('updated_at'), watchlist.get('methodology', ''),
+                                   watchlist.get('kraken_catalog_fetched_at'), origin))
+    for rank, item in enumerate(watchlist.get('items', []), 1):
+        db.execute('''INSERT INTO watchlist_history_items
+            (snapshot_id, rank, symbol, name, thesis, risk, sources, kraken_pairs)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)''', (cursor.lastrowid, rank, item.get('symbol', ''), item.get('name', ''),
+            item.get('thesis', ''), item.get('risk', ''), json.dumps(item.get('sources', [])), json.dumps(item.get('kraken_pairs', []))))
+
+
+def record_alert_revision(db, alert_id, action, recorded_at):
+    db.execute('''INSERT INTO alert_history
+        (alert_id, action, recorded_at, product, threshold, hold_minutes, confirmation, rationale, status)
+        SELECT id, ?, ?, product, threshold, hold_minutes, confirmation, rationale, status
+        FROM price_alerts WHERE id = ?''', (action, recorded_at, alert_id))
+
+
 def initialize():
     """Create analysis tables and migrate the existing cache once, atomically."""
     path = str(Path(DB_PATH).resolve())
@@ -88,6 +107,47 @@ def initialize():
                 start INTEGER NOT NULL, open TEXT NOT NULL, high TEXT NOT NULL, low TEXT NOT NULL,
                 close TEXT NOT NULL, volume TEXT NOT NULL, fetched_at REAL NOT NULL,
                 PRIMARY KEY(product_id, granularity, start))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS price_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, product TEXT NOT NULL, threshold TEXT NOT NULL,
+                hold_minutes INTEGER NOT NULL, confirmation TEXT NOT NULL, rationale TEXT NOT NULL,
+                status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                monitoring_since REAL NOT NULL, last_checked REAL, last_error TEXT)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS alert_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id INTEGER NOT NULL,
+                product TEXT NOT NULL, threshold TEXT NOT NULL, message TEXT NOT NULL,
+                triggered_at REAL NOT NULL, FOREIGN KEY(alert_id) REFERENCES price_alerts(id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS alert_email_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL UNIQUE,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL,
+                updated_at REAL NOT NULL, last_error TEXT,
+                FOREIGN KEY(event_id) REFERENCES alert_events(id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS watchlist_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at REAL NOT NULL, updated_at REAL,
+                methodology TEXT NOT NULL, kraken_catalog_fetched_at REAL, origin TEXT NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS watchlist_history_items (
+                snapshot_id INTEGER NOT NULL, rank INTEGER NOT NULL, symbol TEXT NOT NULL, name TEXT NOT NULL,
+                thesis TEXT NOT NULL, risk TEXT NOT NULL, sources TEXT NOT NULL, kraken_pairs TEXT NOT NULL,
+                PRIMARY KEY(snapshot_id, rank), FOREIGN KEY(snapshot_id) REFERENCES watchlist_history(id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS alert_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id INTEGER NOT NULL, action TEXT NOT NULL,
+                recorded_at REAL NOT NULL, product TEXT NOT NULL, threshold TEXT NOT NULL,
+                hold_minutes INTEGER NOT NULL, confirmation TEXT NOT NULL, rationale TEXT NOT NULL, status TEXT NOT NULL,
+                FOREIGN KEY(alert_id) REFERENCES price_alerts(id))''')
+            db.execute('CREATE INDEX IF NOT EXISTS alert_history_alert ON alert_history(alert_id, id)')
+            if not db.execute("SELECT 1 FROM schema_migrations WHERE name = ?", ('research_alert_history_v1',)).fetchone():
+                now = time.time()
+                row = db.execute("SELECT value FROM app_settings WHERE key = 'research_watchlist'").fetchone()
+                if row:
+                    try:
+                        current = json.loads(row[0])
+                        if isinstance(current, dict) and isinstance(current.get('items'), list) and all(isinstance(item, dict) for item in current['items']):
+                            store_watchlist_snapshot(db, current, now, 'baseline')
+                    except (ValueError, TypeError):
+                        pass
+                for (alert_id,) in db.execute('SELECT id FROM price_alerts').fetchall():
+                    record_alert_revision(db, alert_id, 'baseline', now)
+                db.execute('INSERT INTO schema_migrations (name) VALUES (?)', ('research_alert_history_v1',))
             if not db.execute("SELECT 1 FROM schema_migrations WHERE name = ?", ("cache_to_market_tables_v1",)).fetchone():
                 for key, fetched_at, raw in db.execute("SELECT cache_key, fetched_at, payload FROM market_cache").fetchall():
                     try:
