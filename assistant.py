@@ -48,7 +48,7 @@ The practice wallet uses simulated USD spot trades only. When the user explicitl
 requests a paper order, use the paper tools. A buy at or below a specified price
 is a buy limit. A buy triggered at or above a level is a buy stop-market, with a
 required maximum USD spend including fees. Attached exits are a stop-loss and/or
-take-profit bracket; when both are present they are OCO, one cancels the other.
+take-profit bracket; when both are present they are OCO, one cancels the other. An optional maximum holding time starts at the simulated buy fill and queues a market exit at expiry.
 Ask for missing order parameters unless the user explicitly delegates them.
 Set simulated cash only on an explicit request to change the practice balance.
 Report order acceptance separately from execution. Cancel pending paper orders
@@ -61,7 +61,7 @@ TOOLS = [
     {'type': 'function', 'name': 'query_paper_history', 'description': 'Read past paper orders, fills with saved market depth, or order state events, including records older than the wallet summary. Baseline events and absent fill context indicate pre-migration records. Return up to 25 per page.', 'parameters': {'type': 'object', 'properties': {'kind': {'type': 'string', 'enum': ['orders', 'fills', 'events']}, 'order_id': {'type': ['integer', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['kind', 'order_id', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'set_paper_cash', 'description': 'Set the total simulated USD cash balance only when explicitly requested. The amount includes reserved cash. This records a cash adjustment and preserves orders, positions and trade history.', 'parameters': {'type': 'object', 'properties': {'amount': {'type': 'string', 'description': 'New total simulated USD cash as a decimal string, including reserved cash.'}}, 'required': ['amount'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'place_paper_order', 'description': 'Submit a simulated USD spot buy, optionally with attached stop-loss and take-profit OCO exits. Only use on explicit user request. Limit buys at or below entry_price; stop_market triggers at or above it. Use decimal strings, base-asset quantity, and a maximum USD budget including fees for stop_market. Use null for unused budget and exits.',
-     'parameters': {'type': 'object', 'properties': {'product': {'type': 'string'}, 'quantity': {'type': 'string'}, 'entry_type': {'type': 'string', 'enum': ['limit', 'stop_market']}, 'entry_price': {'type': 'string'}, 'budget': {'type': ['string', 'null']}, 'stop_loss': {'type': ['string', 'null']}, 'take_profit': {'type': ['string', 'null']}, 'strategy': {'type': ['string', 'null'], 'description': 'Strategy name if known, otherwise null.'}, 'rationale': {'type': ['string', 'null'], 'description': 'Reason for this trade if known, otherwise null.'}}, 'required': ['product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'], 'additionalProperties': False}, 'strict': True},
+     'parameters': {'type': 'object', 'properties': {'product': {'type': 'string'}, 'quantity': {'type': 'string'}, 'entry_type': {'type': 'string', 'enum': ['limit', 'stop_market']}, 'entry_price': {'type': 'string'}, 'budget': {'type': ['string', 'null']}, 'stop_loss': {'type': ['string', 'null']}, 'take_profit': {'type': ['string', 'null']}, 'strategy': {'type': ['string', 'null'], 'description': 'Strategy name if known, otherwise null.'}, 'rationale': {'type': ['string', 'null'], 'description': 'Reason for this trade if known, otherwise null.'}, 'max_hold_minutes': {'type': ['integer', 'null'], 'description': 'Maximum minutes after the buy fills before requesting a market exit, or null.'}}, 'required': ['product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale', 'max_hold_minutes'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'manage_paper_order', 'description': 'On explicit request, cancel a pending paper buy or request a market close of an open paper position. Use get_paper_wallet to identify its ID.', 'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}, 'action': {'type': 'string', 'enum': ['cancel', 'close']}}, 'required': ['id', 'action'], 'additionalProperties': False}, 'strict': True},
     {'type': 'function', 'name': 'query_watchlist_history', 'description': 'Read saved ranked research watchlist snapshots, methodology, sources, risks and timestamps. Baseline snapshots contain only the state available at migration. Times are Unix seconds UTC, start inclusive, end exclusive. Use null for missing bounds; page size up to 10.',
      'parameters': {'type': 'object', 'properties': {'start': {'type': ['number', 'null']}, 'end': {'type': ['number', 'null']}, 'limit': {'type': 'integer'}, 'offset': {'type': 'integer'}}, 'required': ['start', 'end', 'limit', 'offset'], 'additionalProperties': False}, 'strict': True},
@@ -106,7 +106,7 @@ def run_tool(name, args):
         if name == 'set_paper_cash':
             return paper.set_cash(args.get('amount'))
         if name == 'place_paper_order':
-            if not {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit'} <= set(args) <= {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'}:
+            if not {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit'} <= set(args) <= {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale', 'max_hold_minutes'}:
                 raise ValueError('Provide all paper order fields, with null for unused fields.')
             return paper.place(**args)
         if name == 'manage_paper_order':
@@ -174,6 +174,19 @@ def citation_links(output):
 
 
 def chat(messages, model=None, client=None, tool_runner=None):
+    actions = []
+    try:
+        return _chat(messages, model, client, tool_runner, actions)
+    except Exception:
+        if actions:
+            lines = '\n'.join(f'- {entry}' for entry in actions)
+            return (f'The assistant was interrupted before it could finish its response. '
+                    f'These actions were attempted or completed; check their current status before retrying:\n{lines}\n\n'
+                    f'The rest of the request may be incomplete.')
+        raise
+
+
+def _chat(messages, model, client, tool_runner, actions):
     if client is None:
         api_key = chatgpt_auth.access_token()
         try:
@@ -188,14 +201,24 @@ def chat(messages, model=None, client=None, tool_runner=None):
         raise ValueError('Select an available model in Settings.')
     user_prompt = prompt_settings.get_prompt()
     instructions = INSTRUCTIONS + ('\n\nUser preferences (apply alongside the app instructions above):\n' + user_prompt if user_prompt else '')
-    for _ in range(8):
+    max_calls = 64
+    max_rounds = 24
+    mutating = {'create_price_monitor', 'edit_price_monitor', 'cancel_price_monitor',
+                'update_research_watchlist', 'place_paper_order', 'manage_paper_order', 'set_paper_cash'}
+    for round_index in range(max_rounds + 1):
+        final_round = round_index == max_rounds or calls >= max_calls
         response = None
         streamed_items = {}
         text_deltas = []
-        with client.responses.create(model=model, instructions=instructions, input=items,
-                                     tools=[{'type': 'namespace', 'name': 'market',
-                                             'description': 'Market research and watchlist tools.', 'tools': TOOLS}, {'type': 'web_search'}],
-                                     store=False, stream=True) as stream:
+        request = {'model': model, 'instructions': instructions, 'input': items,
+                   'tools': [{'type': 'namespace', 'name': 'market',
+                              'description': 'Market research and watchlist tools.', 'tools': TOOLS}, {'type': 'web_search'}],
+                   'store': False, 'stream': True}
+        if final_round:
+            request['tool_choice'] = 'none'
+            request['instructions'] += ('\nThe tool budget for this request has been reached. '
+                'Do not call more tools. Summarize completed actions, any failures, and unfinished work accurately.')
+        with client.responses.create(**request) as stream:
             for event in stream:
                 if event.type == 'response.output_item.done':
                     streamed_items[event.output_index] = event.item
@@ -227,15 +250,27 @@ def chat(messages, model=None, client=None, tool_runner=None):
             if citations:
                 return text + '\n\nSources: ' + ' · '.join(f'[{title}]({url})' for title, url in citations[:12])
             return text
-        calls += len(tool_calls)
-        if calls > 16:
-            raise RuntimeError("The assistant reached its market lookup limit. Please narrow your question.")
+        if final_round:
+            raise RuntimeError('The assistant could not finish after reaching its tool limit.')
         for call in tool_calls:
+            name = call.name.rsplit('.', 1)[-1]
             try:
                 args = json.loads(call.arguments)
             except (ValueError, TypeError):
                 result = {"error": "Invalid tool arguments"}
             else:
-                result = (tool_runner or run_tool)(call.name.rsplit('.', 1)[-1], args)
+                if calls >= max_calls:
+                    result = {'error': 'Tool budget exhausted; this action was not run.'}
+                else:
+                    calls += 1
+                    if name in mutating:
+                        actions.append(f'{name}: attempted; result unknown')
+                    result = (tool_runner or run_tool)(name, args)
+                    if name in mutating:
+                        if isinstance(result, dict) and result.get('error'):
+                            actions[-1] = f"{name}: failed ({result['error']})"
+                        else:
+                            ident = result.get('id') if isinstance(result, dict) else None
+                            actions[-1] = f'{name}: completed' + (f' (ID {ident})' if ident is not None else '')
             items.append({"type": "function_call_output", "call_id": call.call_id, "output": json.dumps(result)})
     raise RuntimeError("The assistant reached its lookup limit. Please narrow your question.")

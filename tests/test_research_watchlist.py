@@ -47,5 +47,15 @@ class ResearchTests(unittest.TestCase):
         output = [SimpleNamespace(type='message', content=[SimpleNamespace(annotations=[annotation])])]
         self.assertEqual(assistant.citation_links(output), [('News', 'https://example.com/a')])
 
+    def test_historical_chart_uses_saved_candles_and_rejects_missing_coverage(self):
+        candles = [{'start': str(t), 'open': '10', 'high': '12', 'low': '9', 'close': '11', 'volume': '1'} for t in (0, 3600, 7200)]
+        cache.put('kraken_history:BTC-USD:7d', {'product_id': 'BTC-USD', 'granularity': 'ONE_HOUR', 'candles': candles}, fetched_at=9000)
+        with patch('kraken.time.time', return_value=20000):
+            data = kraken.history_around('BTC-USD', '1h', 4000)
+            self.assertEqual(data['granularity'], 'ONE_HOUR')
+            self.assertEqual(len(data['candles']), 3)
+            with self.assertRaisesRegex(ValueError, 'No saved price candles'):
+                kraken.history_around('ETH-USD', '1h', 4000)
+
 
 if __name__ == '__main__': unittest.main()

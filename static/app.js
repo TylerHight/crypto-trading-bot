@@ -9,6 +9,7 @@ let viewRevision = 0;
 let viewSave = Promise.resolve();
 let selectedAlert = null;
 let selectedPaperOrder = null;
+let paperChartAnchor = null;
 let paperSelectionRevision = 0;
 let paperRefreshRequest = 0;
 const history = document.querySelector('#history');
@@ -66,6 +67,7 @@ window.addEventListener('select-market', event => {
   selectedAlert = alert && alert.product === product && Number.isFinite(Number(alert.threshold)) && Number(alert.threshold) > 0 ? alert : null;
   const order = event.detail.paperOrder;
   selectedPaperOrder = order && order.product === product && Number.isInteger(order.id) ? order : null;
+  paperChartAnchor = selectedPaperOrder && selectedPaperOrder.status === 'closed' && Number(selectedPaperOrder.exit_fill_at) > 0 ? Number(selectedPaperOrder.exit_fill_at) : null;
   paperSelectionRevision++;
   setWidgetOpen(document.querySelector('[aria-controls="market-history-content"]'), true);
   if (document.querySelector('#workspace-markets').hidden) {
@@ -152,14 +154,18 @@ async function loadHistory() {
   history.setAttribute('aria-busy', 'true');
   history.replaceChildren(element('div', 'empty', 'Fetching price history…'));
   try {
-    const response = await fetch(`/api/history?product=${encodeURIComponent(currentProduct)}&window=${currentWindow}`);
+    const triggerTime = selectedAlert && Number(selectedAlert.triggeredAt) > 0 ? Number(selectedAlert.triggeredAt) : null;
+    const anchorTime = triggerTime === null ? paperChartAnchor : triggerTime;
+    const around = anchorTime === null ? '' : `&around=${encodeURIComponent(anchorTime)}`;
+    const response = await fetch(`/api/history?product=${encodeURIComponent(currentProduct)}&window=${currentWindow}${around}`);
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Unable to retrieve price history.');
     if (id !== historyRequestId) return;
     const points = data.candles.filter(c => c.start != null && c.close != null && c.start !== '' && c.close !== '').map(c => ({time: Number(c.start), price: Number(c.close)})).filter(p => Number.isFinite(p.time) && Number.isFinite(p.price));
     if (points.length < 2) { history.replaceChildren(element('div', 'empty', 'Not enough historical data for this window.')); return; }
     const min = Math.min(...points.map(p => p.price)), max = Math.max(...points.map(p => p.price));
-    const first = points[0].time, last = points[points.length - 1].time;
+    const intervals = {'ONE_MINUTE': 60, 'FIVE_MINUTE': 300, 'ONE_HOUR': 3600};
+    const first = anchorTime === null ? points[0].time : Math.min(points[0].time, anchorTime), last = anchorTime === null ? points[points.length - 1].time + intervals[data.granularity] : Math.max(points[points.length - 1].time + intervals[data.granularity], anchorTime);
     const alert = selectedAlert && selectedAlert.product === data.product_id ? selectedAlert : null;
     const paperOrder = selectedPaperOrder && selectedPaperOrder.product === data.product_id ? selectedPaperOrder : null;
     const paperLevels = paperOrder ? [
@@ -172,8 +178,8 @@ async function loadHistory() {
     const span = upper - lower || Math.abs(upper) * 0.01 || 1;
     const floor = Math.max(0, lower - span * 0.08), ceiling = upper + span * 0.08;
     const alertPrice = alert ? Number(alert.threshold) : null;
-    const holdMinutes = alert && !alert.historical ? Number(alert.holdMinutes) : 0;
-    const holdStart = Number.isFinite(holdMinutes) && holdMinutes > 0 ? last - holdMinutes * 60 : null;
+    const holdMinutes = alert ? Number(alert.holdMinutes) : 0;
+    const holdStart = Number.isFinite(holdMinutes) && holdMinutes > 0 ? (triggerTime === null ? last : triggerTime) - holdMinutes * 60 : null;
     const x = p => (p.time - first) / (last - first || 1) * 1000;
     const y = p => 250 - (p.price - floor) / (ceiling - floor) * 250;
     const formatPrice = value => new Intl.NumberFormat(undefined, {maximumFractionDigits: 8}).format(value);
@@ -203,6 +209,12 @@ async function loadHistory() {
       alertLine.setAttribute('x1', '0'); alertLine.setAttribute('x2', '1000'); alertLine.setAttribute('y1', position); alertLine.setAttribute('y2', position);
       alertLine.setAttribute('class', 'chart-alert-line'); alertLine.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(alertLine);
     }
+    if (triggerTime !== null) {
+      const triggerLine = document.createElementNS(ns, 'line');
+      triggerLine.setAttribute('x1', x({time: triggerTime})); triggerLine.setAttribute('x2', x({time: triggerTime}));
+      triggerLine.setAttribute('y1', '0'); triggerLine.setAttribute('y2', '250');
+      triggerLine.setAttribute('class', 'chart-trigger-line'); triggerLine.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(triggerLine);
+    }
     for (const level of paperLevels) {
       const price = Number(level.value);
       if (price < floor || price > ceiling) continue;
@@ -212,7 +224,18 @@ async function loadHistory() {
       line.setAttribute('class', `chart-paper-line chart-paper-${level.type}`);
       line.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(line);
     }
-    const intervals = {'ONE_MINUTE': 60, 'FIVE_MINUTE': 300, 'ONE_HOUR': 3600};
+    const fills = paperOrder ? [
+      {label: 'Buy filled', time: paperOrder.entry_fill_at, price: paperOrder.entry_fill_price, type: 'buy'},
+      {label: 'Sell filled', time: paperOrder.exit_fill_at, price: paperOrder.exit_fill_price, type: 'sell'},
+    ].filter(fill => Number(fill.time) > 0 && Number.isFinite(Number(fill.time))) : [];
+    fills.forEach(fill => {
+      if (fill.time < first || fill.time > last) return;
+      const line = document.createElementNS(ns, 'line');
+      line.setAttribute('x1', x({time: fill.time})); line.setAttribute('x2', x({time: fill.time}));
+      line.setAttribute('y1', '0'); line.setAttribute('y2', '250');
+      line.setAttribute('class', `chart-fill-line chart-fill-${fill.type}`);
+      line.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(line);
+    });
     const line = document.createElementNS(ns, 'path');
     line.setAttribute('d', points.map((p, i) => `${i === 0 || p.time - points[i - 1].time > intervals[data.granularity] * 1.5 ? 'M' : 'L'}${x(p)},${y(p)}`).join(' '));
     line.setAttribute('class', 'chart-line'); line.setAttribute('vector-effect', 'non-scaling-stroke'); svg.append(line);
@@ -228,7 +251,8 @@ async function loadHistory() {
     }
     slider.addEventListener('input', () => selectPoint(Number(slider.value)));
     svg.addEventListener('pointermove', event => { const bounds = svg.getBoundingClientRect(); const t = first + Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) * (last - first); let nearest = 0; points.forEach((point, i) => { if (Math.abs(point.time - t) < Math.abs(points[nearest].time - t)) nearest = i; }); selectPoint(nearest); });
-    selectPoint(points.length - 1);
+    const initialPoint = anchorTime === null ? points.length - 1 : points.reduce((best, point, index) => Math.abs(point.time - anchorTime) < Math.abs(points[best].time - anchorTime) ? index : best, 0);
+    selectPoint(initialPoint);
     plot.append(svg); chart.append(axis, plot);
     const dates = element('div', 'chart-dates', ''); [first, (first + last) / 2, last].forEach(value => dates.append(element('span', '', formatTime(value))));
     const freshness = element('div', 'history-meta', `Fetched ${new Date(data.fetched_at * 1000).toLocaleTimeString()}${data.cached ? ' · cached' : ''} · ${data.granularity.toLowerCase().replaceAll('_', ' ')} candles`);
@@ -249,6 +273,28 @@ async function loadHistory() {
           : `${paperOrder.quantity} units · Current position value unavailable (no fresh bid)`;
       } else valueText = `No open position · ${paperOrder.quantity} units · ${status}`;
       box.append(element('p', '', valueText));
+      if (!paperOrder.entry_fill_at) box.append(element('p', '', 'Buy has not filled; position has not opened.'));
+      fills.forEach(fill => {
+        const inRange = fill.time >= first && fill.time <= last;
+        const row = element('p', `chart-fill-label chart-fill-label-${fill.type}`, `${fill.label}: ${new Date(fill.time * 1000).toLocaleString()}${fill.price ? ` · ${formatPrice(Number(fill.price))} USD` : ''}${inRange ? '' : ' · outside chart range'}`);
+        if (!inRange) {
+          const button = element('button', 'market-link chart-fill-view', 'View on chart');
+          button.type = 'button';
+          button.addEventListener('click', () => { paperChartAnchor = Number(fill.time); loadHistory(); });
+          row.append(document.createTextNode(' · '), button);
+        }
+        box.append(row);
+      });
+      if (paperOrder.entry_fill_at && !paperOrder.exit_fill_at && paperOrder.status === 'open') box.append(element('p', '', 'Position is still open.'));
+      if (paperChartAnchor !== null) {
+        const latest = element('button', 'alert-button', 'Return to latest prices'); latest.type = 'button';
+        latest.addEventListener('click', () => { paperChartAnchor = null; loadHistory(); });
+        box.append(latest);
+      }
+      if (paperOrder.max_hold_minutes) {
+        const timeText = paperOrder.exit_at ? `Time exit: ${new Date(paperOrder.exit_at * 1000).toLocaleString()}` : `Max hold: ${paperOrder.max_hold_minutes} minutes after fill`;
+        box.append(element('p', '', timeText));
+      }
       const legend = element('div', 'chart-paper-legend', '');
       paperLevels.forEach(level => {
         const price = Number(level.value);
@@ -263,18 +309,30 @@ async function loadHistory() {
       const location = alertPrice > ceiling ? ' · above the visible range (shown at top edge)' : alertPrice < floor ? ' · below the visible range (shown at bottom edge)' : '';
       const description = alert.historical ? alert.message : `Above ${formatPrice(alertPrice)} ${data.product_id.split('-')[1]} for ${alert.holdMinutes} min · ${alert.confirmation} · ${alert.status.replaceAll('_', ' ')}`;
       content.push(element('div', 'chart-alert', `${alert.historical ? (alert.label || 'Triggered alert') : 'Selected alert'}: ${description}${location}`));
-      if (holdStart !== null) content.push(element('div', 'chart-hold-caption', `${holdMinutes}-minute hold interval ending at the latest displayed candle timestamp${holdStart < first ? ' (start is before the visible range)' : '; vertical line marks its start'}. Illustration only, not alert progress.`));
+      if (triggerTime !== null) {
+        const historicalNote = element('div', 'chart-hold-caption', `Triggered ${new Date(triggerTime * 1000).toLocaleString()} · solid vertical line marks the trigger time${holdStart !== null ? `; dashed vertical line marks the start of the ${holdMinutes}-minute hold` : ''}${holdStart !== null && holdStart < first ? ' (before the visible range)' : ''}.`);
+        const latest = element('button', 'alert-button', 'Return to latest prices'); latest.type = 'button';
+        latest.addEventListener('click', () => { selectedAlert = null; loadHistory(); });
+        content.push(historicalNote, latest);
+      } else if (holdStart !== null) content.push(element('div', 'chart-hold-caption', `${holdMinutes}-minute hold interval ending at the latest displayed candle timestamp${holdStart < first ? ' (start is before the visible range)' : '; vertical line marks its start'}. Illustration only, not alert progress.`));
     }
     history.replaceChildren(...content, chart, dates, slider, element('div', 'chart-hint', 'Move over the chart or use the slider to inspect a candle.'), freshness);
   } catch (error) {
-    if (id === historyRequestId) history.replaceChildren(element('div', 'empty error', error.message || 'Unable to retrieve price history.'));
+    if (id === historyRequestId) {
+      const message = element('div', 'empty error', error.message || 'Unable to retrieve price history.');
+      if ((selectedAlert && Number(selectedAlert.triggeredAt) > 0) || paperChartAnchor !== null) {
+        const latest = element('button', 'alert-button', 'Return to latest prices'); latest.type = 'button';
+        latest.addEventListener('click', () => { selectedAlert = null; paperChartAnchor = null; loadHistory(); });
+        history.replaceChildren(message, latest);
+      } else history.replaceChildren(message);
+    }
   } finally {
     if (id === historyRequestId) history.setAttribute('aria-busy', 'false');
   }
 }
 
-form.addEventListener('submit', event => { event.preventDefault(); selectedAlert = null; selectedPaperOrder = null; paperSelectionRevision++; viewRevision++; lookup(input.value); });
-document.querySelectorAll('[data-pair]').forEach(button => button.addEventListener('click', () => { selectedAlert = null; selectedPaperOrder = null; paperSelectionRevision++; viewRevision++; lookup(button.dataset.pair); }));
+form.addEventListener('submit', event => { event.preventDefault(); selectedAlert = null; selectedPaperOrder = null; paperChartAnchor = null; paperSelectionRevision++; viewRevision++; lookup(input.value); });
+document.querySelectorAll('[data-pair]').forEach(button => button.addEventListener('click', () => { selectedAlert = null; selectedPaperOrder = null; paperChartAnchor = null; paperSelectionRevision++; viewRevision++; lookup(button.dataset.pair); }));
 document.querySelectorAll('[data-window]').forEach(button => button.addEventListener('click', () => {
   viewRevision++;
   currentWindow = button.dataset.window;

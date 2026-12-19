@@ -40,6 +40,7 @@ The web interface shows 1-hour, 24-hour, and 7-day price history using Kraken ca
 | `paper_fills`, `paper_fill_context` | Simulated executions, fees, and the ticker price and remaining order-book depth used for each new fill. |
 | `paper_cash_adjustments` | Practice-wallet cash changes, separate from trade fills. |
 | `alert_email_outbox` | Email delivery queue and delivery attempts for alerts triggered after email notifications are enabled. |
+| `paper_email_outbox` | Delivery attempts for alert-driven paper orders and paper fills. |
 
 Timestamps are Unix seconds in UTC; candle price and volume values are stored as text to preserve exchange precision. Collection occurs only when the web app or assistant requests market data. Old cache entries contain only the latest cached response per key, so the migration cannot recover observations already replaced or expired data that was never fetched. The CLI price command does not save data. Stored candle ranges may contain gaps, and the latest candle may be incomplete. The assistant can list available stored series and query up to 200 rows per request using read-only, parameterized tools; it does not have arbitrary SQL access.
 
@@ -70,9 +71,13 @@ The assistant can create local one-shot price monitors when explicitly requested
 
 The assistant can cancel a specific active monitor when explicitly requested. Triggered alerts can be moved out of the alert list with **Move to history**; their history and any queued email are retained. Hidden triggers are removed from the recent-triggers display.
 
+Paper buys can specify a maximum holding time in minutes. The timer starts when the buy fills, not when the order is submitted. When it expires, the app queues a simulated market exit, which remains pending until fresh market data and sufficient displayed depth are available. The timer uses elapsed wall-clock time and is checked when the server runs, including after a restart. Existing orders without a holding time have no time exit. Pending buy orders do not expire automatically.
+
 New alert triggers automatically queue an assistant review and, when the assistant can choose valid parameters, one linked paper buy with stop-loss and take-profit. The assistant is instructed to research the alert and use a relatively high-risk approach. This consumes the selected ChatGPT model's plan usage and runs only while the app server is running. The Alerts page shows each review, its conversation, and any linked order, and allows automation to be paused or failed reviews retried. Alerts triggered while paused are not queued. A queued review can finish after pausing if it was already running. Reviews require a selected model and a working ChatGPT connection. Previously triggered alerts are not replayed when this feature is installed.
 
 In Alerts, open **Email notifications** to enable Gmail delivery. Create a Gmail app password (Google requires 2-Step Verification), enter it in the app, and send a test. The app password is stored in the operating system credential store, not the database. The recipient and delivery log are stored locally. The server must be running for monitors and email delivery; only alerts triggered after email is enabled are queued. Failed messages retry up to five times and can be manually requeued. Disabling pauses pending messages, which retain their original recipients and resume when re-enabled. A sent status means Gmail accepted the message, not that it reached the inbox. A crash after Gmail accepts a message but before the local status is saved can cause a duplicate retry. Google may impose sending limits and revoke app passwords after an account password change.
+
+While email notifications are enabled, alert-driven paper orders and every paper buy or sell fill create separate queued emails. Each message reports the estimated portfolio value at email delivery time, or states when fresh position prices are unavailable. Past events are not emailed retroactively.
 
 ## Selected endpoints
 

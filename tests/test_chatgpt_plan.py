@@ -76,5 +76,69 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(calls[1]['input'][-1]['type'], 'function_call_output')
         self.assertEqual(calls[1]['input'][-1]['call_id'], 'call-1')
 
+    def test_broad_research_can_use_more_than_sixteen_tools(self):
+        class Call:
+            type = 'function_call'
+            name = 'get_market_price'
+            arguments = '{"product":"BTC-USD"}'
+            def __init__(self, i): self.call_id = f'call-{i}'
+            def model_dump(self, **kwargs):
+                return {'type': self.type, 'name': self.name, 'arguments': self.arguments, 'call_id': self.call_id}
+        class Stream:
+            def __init__(self, events): self.events = events
+            def __enter__(self): return iter(self.events)
+            def __exit__(self, *args): pass
+        calls = []
+        def create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                events = [SimpleNamespace(type='response.output_item.done', output_index=i, item=Call(i)) for i in range(17)]
+                return Stream(events + [SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed', output=[], output_text=''))])
+            return Stream([SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed', output=[], output_text='Research complete'))])
+        with patch('assistant.prompt_settings.get_prompt', return_value=''), patch('assistant.run_tool', return_value={'price': '100'}) as tool:
+            result = assistant.chat([{'role': 'user', 'content': 'Research'}], model='model', client=SimpleNamespace(responses=SimpleNamespace(create=create)))
+        self.assertEqual(result, 'Research complete')
+        self.assertEqual(tool.call_count, 17)
+
+    def test_interrupted_response_reports_completed_action(self):
+        class Call:
+            type = 'function_call'; name = 'cancel_price_monitor'; arguments = '{"id":42}'; call_id = 'one'
+            def model_dump(self, **kwargs): return {'type': self.type, 'name': self.name, 'arguments': self.arguments, 'call_id': self.call_id}
+        class Stream:
+            def __enter__(self): return iter([SimpleNamespace(type='response.output_item.done', output_index=0, item=Call()), SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed', output=[], output_text=''))])
+            def __exit__(self, *args): pass
+        calls = []
+        def create(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1: return Stream()
+            raise RuntimeError('connection lost')
+        with patch('assistant.prompt_settings.get_prompt', return_value=''), patch('assistant.run_tool', return_value={'cancelled': True, 'id': 42}):
+            result = assistant.chat([{'role': 'user', 'content': 'Cancel alert'}], model='model', client=SimpleNamespace(responses=SimpleNamespace(create=create)))
+        self.assertIn('cancel_price_monitor: completed (ID 42)', result)
+        self.assertIn('incomplete', result)
+
+    def test_tool_budget_requests_final_summary_and_does_not_execute_overflow(self):
+        class Call:
+            type = 'function_call'; name = 'get_market_price'; arguments = '{"product":"BTC-USD"}'
+            def __init__(self, i): self.call_id = str(i)
+            def model_dump(self, **kwargs): return {'type': self.type, 'name': self.name, 'arguments': self.arguments, 'call_id': self.call_id}
+        class Stream:
+            def __init__(self, events): self.events = events
+            def __enter__(self): return iter(self.events)
+            def __exit__(self, *args): pass
+        requests = []
+        def create(**kwargs):
+            requests.append(kwargs.copy())
+            if len(requests) == 1:
+                events = [SimpleNamespace(type='response.output_item.done', output_index=i, item=Call(i)) for i in range(70)]
+                return Stream(events + [SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed', output=[], output_text=''))])
+            return Stream([SimpleNamespace(type='response.completed', response=SimpleNamespace(status='completed', output=[], output_text='Partial research'))])
+        with patch('assistant.prompt_settings.get_prompt', return_value=''), patch('assistant.run_tool', return_value={'price': '100'}) as tool:
+            result = assistant.chat([{'role': 'user', 'content': 'Research'}], model='model', client=SimpleNamespace(responses=SimpleNamespace(create=create)))
+        self.assertEqual(result, 'Partial research')
+        self.assertEqual(tool.call_count, 64)
+        self.assertEqual(requests[1]['tool_choice'], 'none')
+        self.assertEqual(sum('Tool budget exhausted' in item.get('output', '') for item in requests[1]['input'] if isinstance(item, dict)), 6)
+
 
 if __name__ == '__main__': unittest.main()

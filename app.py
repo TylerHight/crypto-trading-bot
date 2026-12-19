@@ -86,7 +86,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = kraken.product_data(product)
             else:
                 window = params.get("window", ["24h"])[0]
-                data = kraken.history_data(product, window)
+                around = params.get('around', [None])[0]
+                data = kraken.history_data(product, window) if around is None else kraken.history_around(product, window, float(around))
             self.json_response(200, data)
         except HTTPError as error:
             status = 404 if error.code == 404 else 502
@@ -129,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise ValueError('Invalid paper order request.')
                 action = body.get('action')
-                if action == 'place' and {'action', 'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit'} <= set(body) <= {'action', 'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'}:
+                if action == 'place' and {'action', 'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit'} <= set(body) <= {'action', 'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale', 'max_hold_minutes'}:
                     result = paper.place(**{key: value for key, value in body.items() if key != 'action'})
                 elif action in ('cancel', 'close') and set(body) == {'action', 'id'}:
                     result = paper.manage(body['id'], action)

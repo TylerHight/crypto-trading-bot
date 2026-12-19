@@ -62,6 +62,8 @@ def alert_changes(alert_id=None, product=None, start=None, end=None, limit=20, o
     where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
     with closing(cache.connect()) as db:
         db.row_factory = sqlite3.Row
-        rows = db.execute('SELECT * FROM alert_history' + where + ' ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?', (*args, limit + 1, offset)).fetchall()
+        rows = db.execute('''SELECT alert_history.*, (SELECT e.triggered_at FROM alert_events e
+            WHERE e.alert_id=alert_history.alert_id ORDER BY e.id DESC LIMIT 1) AS triggered_at
+            FROM alert_history''' + where + ' ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?', (*args, limit + 1, offset)).fetchall()
     return {'changes': [dict(row) for row in rows[:limit]], 'next_offset': offset + limit if len(rows) > limit else None,
             'note': 'Times are Unix seconds UTC. Baselines are current states captured during migration, not creation or edit events.'}

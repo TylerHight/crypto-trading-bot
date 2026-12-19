@@ -1,6 +1,7 @@
 """A local USD spot simulator using Kraken's public market data."""
 import logging
 import json
+from bisect import bisect_right
 import sqlite3
 import threading
 import time
@@ -9,6 +10,7 @@ from decimal import Decimal, InvalidOperation, ROUND_UP
 
 import cache
 import kraken
+import email_notifications
 from price import validate_product
 
 MAKER = Decimal('0.004')
@@ -103,7 +105,9 @@ def _cash_history(db, cash):
     return {'points': [baseline, *reversed(events)], 'has_earlier_events': earlier}
 
 
-def place(product, quantity, entry_type, entry_price, budget=None, stop_loss=None, take_profit=None, strategy=None, rationale=None, alert_event_id=None):
+def place(product, quantity, entry_type, entry_price, budget=None, stop_loss=None, take_profit=None, strategy=None, rationale=None, alert_event_id=None, max_hold_minutes=None):
+    if max_hold_minutes is not None and (type(max_hold_minutes) is not int or not 1 <= max_hold_minutes <= 525600):
+        raise ValueError('Maximum holding time must be a whole number of minutes between 1 and 525600.')
     for value, label, limit in ((strategy, 'Strategy', 120), (rationale, 'Rationale', 2000)):
         if value is not None and (not isinstance(value, str) or len(value) > limit):
             raise ValueError(f'{label} must be text of at most {limit} characters.')
@@ -152,11 +156,13 @@ def place(product, quantity, entry_type, entry_price, budget=None, stop_loss=Non
         if db.execute(f'SELECT count(*) FROM paper_orders WHERE status IN {ACTIVE}').fetchone()[0] >= MAX_ACTIVE:
             raise ValueError(f'The practice wallet supports up to {MAX_ACTIVE} live orders and positions.')
         cursor = db.execute('''INSERT INTO paper_orders
-            (product,quantity,entry_type,entry_price,budget,stop_loss,take_profit,status,created_at,updated_at,strategy,rationale,alert_event_id)
-            VALUES (?,?,?,?,?,?,?,'pending',?,?,?,?,?)''', (product, str(quantity), entry_type, str(entry_price),
+            (product,quantity,entry_type,entry_price,budget,stop_loss,take_profit,status,created_at,updated_at,strategy,rationale,alert_event_id,max_hold_minutes)
+            VALUES (?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)''', (product, str(quantity), entry_type, str(entry_price),
             str(budget), str(stop_loss) if stop_loss is not None else None,
             str(take_profit) if take_profit is not None else None, now, now,
-            strategy.strip() if strategy else None, rationale.strip() if rationale else None, alert_event_id))
+            strategy.strip() if strategy else None, rationale.strip() if rationale else None, alert_event_id, max_hold_minutes))
+        if alert_event_id is not None:
+            email_notifications.enqueue_paper(db, 'order', cursor.lastrowid, now)
         return {'id': cursor.lastrowid, 'product': product, 'status': 'pending', 'reserved_usd': str(budget)}
 
 
@@ -205,6 +211,7 @@ def _record_fill(db, order, side, gross, liquidity, reason, now, observed, last,
     db.execute('''INSERT INTO paper_fill_context(fill_id,observed_at,last_price,asks,bids,fee_rate,source)
         VALUES (?,?,?,?,?,?,?)''', (cursor.lastrowid, observed, str(last), encode(asks), encode(bids),
         str(MAKER if liquidity == 'maker' else TAKER), 'Kraken public ticker and order book'))
+    email_notifications.enqueue_paper(db, 'fill', cursor.lastrowid, now)
 
 
 def _record_portfolio(db, now, force=False):
@@ -213,7 +220,8 @@ def _record_portfolio(db, now, force=False):
     if any(row[1] is None or not 0 <= now - row[2] <= 45 for row in positions):
         return
     previous = db.execute('SELECT recorded_at FROM paper_portfolio_values ORDER BY id DESC LIMIT 1').fetchone()
-    if not force and previous and 0 <= now - previous[0] < 60:
+    interval = 60 if positions else 300
+    if not force and previous and 0 <= now - previous[0] < interval:
         return
     cash, _, _ = _cash_and_fees(db)
     assets = ZERO
@@ -287,7 +295,8 @@ def evaluate(product, observed, last, asks, bids):
             _record_fill(db, order, 'buy', gross, liquidity, order['entry_type'], now, observed, last, asks, bids)
             changed = True
             asks = remaining_asks
-            db.execute("UPDATE paper_orders SET status='open',detail=NULL,updated_at=? WHERE id=?", (now, order_id))
+            exit_at = now + order['max_hold_minutes'] * 60 if order['max_hold_minutes'] is not None else None
+            db.execute("UPDATE paper_orders SET status='open',detail=NULL,updated_at=?,exit_at=? WHERE id=?", (now, exit_at, order_id))
         _record_portfolio(db, now, force=changed)
 
 
@@ -300,9 +309,35 @@ def snapshot(include_cash_history=False):
         cash_history = _cash_history(db, cash) if include_cash_history else None
         active = [dict(row) for row in db.execute(f'SELECT * FROM paper_orders WHERE status IN {ACTIVE} ORDER BY id DESC')]
         recent = [dict(row) for row in db.execute(f'SELECT * FROM paper_orders WHERE status NOT IN {ACTIVE} ORDER BY id DESC LIMIT 25')]
+        orders_by_id = {order['id']: order for order in active + recent}
+        if orders_by_id:
+            placeholders = ','.join('?' for _ in orders_by_id)
+            for fill in db.execute(f'SELECT order_id,side,filled_at,price FROM paper_fills WHERE order_id IN ({placeholders})', tuple(orders_by_id)):
+                prefix = 'entry' if fill['side'] == 'buy' else 'exit'
+                orders_by_id[fill['order_id']][f'{prefix}_fill_at'] = fill['filled_at']
+                orders_by_id[fill['order_id']][f'{prefix}_fill_price'] = fill['price']
         fills = [dict(row) for row in db.execute('SELECT f.*,o.product FROM paper_fills f JOIN paper_orders o ON o.id=f.order_id ORDER BY f.id DESC LIMIT 50')]
         marks = {row['product']: dict(row) for row in db.execute('SELECT * FROM paper_marks')}
-        portfolio_history = [dict(row) for row in db.execute('SELECT recorded_at,cash_usd,assets_usd,total_usd FROM paper_portfolio_values ORDER BY id DESC LIMIT 251')] if include_cash_history else []
+        portfolio_history = [dict(row) for row in db.execute('SELECT recorded_at,cash_usd,assets_usd,total_usd FROM paper_portfolio_values ORDER BY id DESC LIMIT 2001')] if include_cash_history else []
+        cash_continuity = False
+        if include_cash_history and portfolio_history:
+            portfolio_history.reverse()
+            events = sorted(row[0] for row in db.execute('''SELECT filled_at FROM paper_fills WHERE filled_at>=?
+                UNION ALL SELECT recorded_at FROM paper_cash_adjustments WHERE recorded_at>=?''',
+                (portfolio_history[0]['recorded_at'], portfolio_history[0]['recorded_at'])))
+            def unchanged_cash(before, after):
+                if (Decimal(before['assets_usd']) != 0 or Decimal(after['assets_usd']) != 0 or
+                        Decimal(before['cash_usd']) != Decimal(after['cash_usd']) or after['recorded_at'] < before['recorded_at']):
+                    return False
+                index = bisect_right(events, before['recorded_at'])
+                return index == len(events) or events[index] > after['recorded_at']
+            for previous, current in zip(portfolio_history, portfolio_history[1:]):
+                current['cash_continuity'] = unchanged_cash(previous, current)
+            last = portfolio_history[-1]
+            now = time.time()
+            cash_continuity = not any(row['status'] == 'open' for row in active) and unchanged_cash(last, {
+                'assets_usd': '0', 'cash_usd': str(cash), 'recorded_at': now})
+            portfolio_history.reverse()
         buy_costs, realized = {}, ZERO
         for order_id, side, gross, fee in db.execute('SELECT order_id,side,gross,fee FROM paper_fills ORDER BY id'):
             if side == 'buy':
@@ -327,7 +362,7 @@ def snapshot(include_cash_history=False):
             'estimated_equity_usd': str(estimated_value + cash) if fresh else None,
             'maker_rate': str(MAKER), 'taker_rate': str(TAKER), 'positions': positions,
             'orders': [row for row in active if row['status'] != 'open'], 'recent_orders': recent, 'fills': fills,
-            **({'cash_history': cash_history, 'portfolio_history': {'points': list(reversed(portfolio_history[:250])), 'has_earlier_events': len(portfolio_history) > 250}} if include_cash_history else {})}
+            **({'cash_history': cash_history, 'portfolio_history': {'points': list(reversed(portfolio_history[:2000])), 'has_earlier_events': len(portfolio_history) > 2000, 'cash_continuity_to_now': cash_continuity}} if include_cash_history else {})}
 
 
 def query_history(kind, order_id=None, limit=20, offset=0):
@@ -362,6 +397,11 @@ def query_history(kind, order_id=None, limit=20, offset=0):
 
 
 def poll_once():
+    with closing(cache.connect()) as db, db:
+        now = time.time()
+        db.execute("""UPDATE paper_orders SET exit_reason='time_exit', updated_at=?,
+            detail='Maximum holding time reached; waiting for market data and sufficient depth.'
+            WHERE status='open' AND exit_reason IS NULL AND exit_at IS NOT NULL AND exit_at<=?""", (now, now))
     with closing(cache.connect()) as db:
         products = [row[0] for row in db.execute(f'SELECT DISTINCT product FROM paper_orders WHERE status IN {ACTIVE}')]
     for product in products:
@@ -369,6 +409,9 @@ def poll_once():
             evaluate(product, *kraken.paper_market(product))
         except (OSError, ValueError, InvalidOperation, KeyError, IndexError):
             logging.warning('Paper orders for %s are waiting for valid Kraken data.', product)
+    with closing(cache.connect()) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        _record_portfolio(db, time.time())
 
 
 def start_worker():

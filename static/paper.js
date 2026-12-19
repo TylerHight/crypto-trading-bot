@@ -212,7 +212,7 @@ function drawPortfolioChart() {
   if (last !== first && right - left > 150) { ctx.textAlign = 'right'; ctx.fillText(format.format(last * 1000), right, bottom + 17); }
   ctx.strokeStyle = '#5274a5'; ctx.lineWidth = 2; ctx.beginPath();
   portfolioMarkers.forEach((point, index) => {
-    if (!index || portfolioPoints[index].recorded_at - portfolioPoints[index - 1].recorded_at > 90) ctx.moveTo(point.x, point.y);
+    if (!index || (portfolioPoints[index].recorded_at - portfolioPoints[index - 1].recorded_at > 90 && !portfolioPoints[index].cash_continuity)) ctx.moveTo(point.x, point.y);
     else ctx.lineTo(point.x, point.y);
   });
   ctx.stroke();
@@ -235,11 +235,11 @@ function renderPortfolioHistory(data) {
   portfolioPoints = [...data.portfolio_history.points];
   if (data.estimated_equity_usd !== null) {
     portfolioPoints.push({recorded_at: Date.now() / 1000, cash_usd: data.cash_usd,
-      assets_usd: Number(data.estimated_equity_usd) - Number(data.cash_usd), total_usd: data.estimated_equity_usd, current: true});
+      assets_usd: Number(data.estimated_equity_usd) - Number(data.cash_usd), total_usd: data.estimated_equity_usd, current: true, cash_continuity: data.portfolio_history.cash_continuity_to_now});
   }
   portfolioSelector.max = String(Math.max(portfolioPoints.length - 1, 0));
   portfolioSelector.disabled = portfolioPoints.length <= 1;
-  portfolioNote.textContent = (data.portfolio_history.has_earlier_events ? 'Showing the latest 250 recorded values. ' : 'History begins when portfolio tracking starts. ') + 'Gaps indicate unavailable data or the app being stopped.';
+  portfolioNote.textContent = (data.portfolio_history.has_earlier_events ? 'Showing the latest 2,000 recorded values. ' : 'History begins when portfolio tracking starts. ') + 'Cash-only periods with no transactions are connected. Other gaps indicate unavailable valuations.';
   if (portfolioPoints.length) selectPortfolioPoint(wasAtEnd ? portfolioPoints.length - 1 : Math.min(Number(portfolioSelector.value), portfolioPoints.length - 1));
   else portfolioReadout.textContent = 'Portfolio value is unavailable until a fresh bid is available for every position.';
 }
@@ -279,6 +279,10 @@ function renderPaper(data) {
       order.take_profit && `Take-profit $${paperPrice.format(order.take_profit)}`,
     ].filter(Boolean);
     if (exits.length) summary.append(paperNode('p', exits.join(' · ')));
+    if (order.max_hold_minutes) {
+      const label = order.exit_at ? `Time exit ${new Date(order.exit_at * 1000).toLocaleString()}` : `Max hold ${order.max_hold_minutes} min after fill`;
+      summary.append(paperNode('p', label));
+    }
     if (order.cost_basis) {
       const fresh = order.mark && Date.now() / 1000 - order.mark.observed_at <= 45;
       const estimate = fresh ? usd(order.estimated_pnl) : 'awaiting fresh quote';
@@ -397,6 +401,7 @@ paperForm.addEventListener('submit', event => {
     take_profit: data.take_profit || null,
     strategy: data.strategy.trim() || null,
     rationale: data.rationale.trim() || null,
+    max_hold_minutes: data.max_hold_minutes ? Number(data.max_hold_minutes) : null,
   }, event.submitter || paperForm.querySelector('[type="submit"]'),
   result => `Paper order #${result.id} submitted. ${usd(result.reserved_usd)} reserved.`);
 });

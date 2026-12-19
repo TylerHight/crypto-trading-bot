@@ -127,6 +127,10 @@ def initialize():
                     db.execute(f'ALTER TABLE paper_orders ADD COLUMN {name} TEXT')
             if 'alert_event_id' not in columns:
                 db.execute('ALTER TABLE paper_orders ADD COLUMN alert_event_id INTEGER')
+            if 'max_hold_minutes' not in columns:
+                db.execute('ALTER TABLE paper_orders ADD COLUMN max_hold_minutes INTEGER')
+            if 'exit_at' not in columns:
+                db.execute('ALTER TABLE paper_orders ADD COLUMN exit_at REAL')
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS paper_order_alert_event ON paper_orders(alert_event_id) WHERE alert_event_id IS NOT NULL')
             db.execute('''CREATE TABLE IF NOT EXISTS paper_order_events (
                 id INTEGER PRIMARY KEY, order_id INTEGER NOT NULL REFERENCES paper_orders(id),
@@ -181,6 +185,11 @@ def initialize():
                 attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL,
                 updated_at REAL NOT NULL, last_error TEXT,
                 FOREIGN KEY(event_id) REFERENCES alert_events(id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS paper_email_outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, reference_id INTEGER NOT NULL,
+                sender TEXT NOT NULL, recipient TEXT NOT NULL, status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL,
+                updated_at REAL NOT NULL, last_error TEXT, UNIQUE(kind,reference_id))''')
             db.execute('''CREATE TABLE IF NOT EXISTS watchlist_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at REAL NOT NULL, updated_at REAL,
                 methodology TEXT NOT NULL, kraken_catalog_fetched_at REAL, origin TEXT NOT NULL)''')

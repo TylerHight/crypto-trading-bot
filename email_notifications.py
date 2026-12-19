@@ -5,6 +5,7 @@ import smtplib
 import ssl
 import threading
 import time
+from datetime import datetime, timezone
 from contextlib import closing
 from email.message import EmailMessage
 from email.utils import formatdate
@@ -33,10 +34,17 @@ def _settings(db):
 def status():
     with closing(cache.connect()) as db:
         config = _settings(db)
-        rows = db.execute('''SELECT o.status, o.attempts, o.updated_at, o.last_error, e.product, e.triggered_at
-            FROM alert_email_outbox o JOIN alert_events e ON e.id=o.event_id ORDER BY o.id DESC LIMIT 10''').fetchall()
+        rows = db.execute('''SELECT status,attempts,updated_at,last_error,product,occurred_at,kind FROM (
+            SELECT o.status,o.attempts,o.updated_at,o.last_error,e.product,e.triggered_at AS occurred_at,'alert' AS kind
+            FROM alert_email_outbox o JOIN alert_events e ON e.id=o.event_id
+            UNION ALL
+            SELECT o.status,o.attempts,o.updated_at,o.last_error,p.product,
+                   CASE WHEN o.kind='fill' THEN f.filled_at ELSE p.created_at END, o.kind
+            FROM paper_email_outbox o LEFT JOIN paper_fills f ON o.kind='fill' AND f.id=o.reference_id
+            JOIN paper_orders p ON p.id=CASE WHEN o.kind='fill' THEN f.order_id ELSE o.reference_id END
+            ) ORDER BY updated_at DESC LIMIT 10''').fetchall()
     return {'enabled': bool(config['enabled']), 'sender': config['sender'], 'recipient': config['recipient'],
-            'deliveries': [dict(zip(('status', 'attempts', 'updated_at', 'last_error', 'product', 'triggered_at'), row)) for row in rows]}
+            'deliveries': [dict(zip(('status', 'attempts', 'updated_at', 'last_error', 'product', 'triggered_at', 'kind'), row)) for row in rows]}
 
 
 def save(sender, recipient, password):
@@ -74,6 +82,7 @@ def retry_failed():
         if not _settings(db)['enabled']:
             raise ValueError('Enable email notifications before retrying.')
         db.execute("UPDATE alert_email_outbox SET status='pending', attempts=0, next_attempt=?, updated_at=?, last_error=NULL WHERE status='failed'", (now, now))
+        db.execute("UPDATE paper_email_outbox SET status='pending', attempts=0, next_attempt=?, updated_at=?, last_error=NULL WHERE status='failed'", (now, now))
     return status()
 
 
@@ -83,6 +92,54 @@ def enqueue(db, event_id, now):
         db.execute('''INSERT OR IGNORE INTO alert_email_outbox
             (event_id,sender,recipient,status,next_attempt,updated_at) VALUES (?,?,?,'pending',?,?)''',
             (event_id, config['sender'], config['recipient'], now, now))
+
+
+def enqueue_paper(db, kind, reference_id, now):
+    if kind not in ('order', 'fill'):
+        raise ValueError('Invalid paper email type.')
+    config = _settings(db)
+    if config['enabled']:
+        db.execute('''INSERT OR IGNORE INTO paper_email_outbox
+            (kind,reference_id,sender,recipient,status,next_attempt,updated_at)
+            VALUES (?,?,?,?,'pending',?,?)''', (kind, reference_id, config['sender'], config['recipient'], now, now))
+
+
+def _portfolio_text():
+    try:
+        import paper
+        wallet = paper.snapshot()
+        now = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        value = wallet['estimated_equity_usd']
+        if value is None:
+            return f'Portfolio value: unavailable at {now} because one or more position prices are stale. Cash: {wallet["cash_usd"]} USD.'
+        return f'Estimated portfolio value: {value} USD at {now}, including {wallet["cash_usd"]} USD cash. Open positions use recent bids and estimated sale fees.'
+    except Exception:
+        return 'Portfolio value: unavailable at email delivery time.'
+
+
+def _paper_message(db, kind, reference_id):
+    db.row_factory = __import__('sqlite3').Row
+    if kind == 'order':
+        row = db.execute('SELECT * FROM paper_orders WHERE id=?', (reference_id,)).fetchone()
+        if not row:
+            raise ValueError('Paper order not found.')
+        text = (f"Paper order #{row['id']} placed from alert event #{row['alert_event_id']}.\n"
+                f"Market: {row['product']}\nEntry: {row['entry_type']} at {row['entry_price']} USD\n"
+                f"Quantity: {row['quantity']}\nMaximum reserved: {row['budget']} USD\n"
+                f"Stop-loss: {row['stop_loss']} USD\nTake-profit: {row['take_profit']} USD\n"
+                f"Maximum hold: {row['max_hold_minutes']} minutes after fill\n"
+                f"Strategy: {row['strategy'] or 'Not provided'}\nRationale: {row['rationale'] or 'Not provided'}\n"
+                f"Current status: {row['status']}")
+        return f"Spotlight paper order: {row['product']}", text
+    row = db.execute('''SELECT f.*,o.product FROM paper_fills f JOIN paper_orders o ON o.id=f.order_id
+                        WHERE f.id=?''', (reference_id,)).fetchone()
+    if not row:
+        raise ValueError('Paper fill not found.')
+    when = datetime.fromtimestamp(row['filled_at'], timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    text = (f"Paper {row['side'].upper()} filled for order #{row['order_id']} at {when}.\n"
+            f"Market: {row['product']}\nQuantity: {row['quantity']}\nPrice: {row['price']} USD\n"
+            f"Gross: {row['gross']} USD\nFee: {row['fee']} USD ({row['liquidity']})\nReason: {row['reason']}")
+    return f"Spotlight paper {row['side']} fill: {row['product']}", text
 
 
 def _send(sender, recipient, subject, text):
@@ -106,7 +163,7 @@ def send_test():
     if not config['enabled']:
         raise ValueError('Save email settings before sending a test.')
     try:
-        _send(config['sender'], config['recipient'], 'Spotlight: test alert email', 'This is a test of Spotlight alert email delivery. No trade was placed.')
+        _send(config['sender'], config['recipient'], 'Spotlight: test alert email', 'This is a test of Spotlight alert email delivery.\n\n' + _portfolio_text())
     except (OSError, smtplib.SMTPException, RuntimeError):
         raise RuntimeError('Could not send the test email. Check the Gmail address, app password, and network connection.') from None
     return {'sent': True}
@@ -121,19 +178,24 @@ def deliver_pending(now=None):
         rows = db.execute('''SELECT o.*, e.product, e.message FROM alert_email_outbox o
             JOIN alert_events e ON e.id=o.event_id WHERE o.status='pending' AND o.next_attempt<=?
             ORDER BY o.id LIMIT 10''', (now,)).fetchall()
-    for row in rows:
+        paper_rows = db.execute("SELECT * FROM paper_email_outbox WHERE status='pending' AND next_attempt<=? ORDER BY id LIMIT 10", (now,)).fetchall()
+    for table, row in [('alert_email_outbox', row) for row in rows] + [('paper_email_outbox', row) for row in paper_rows]:
         try:
-            _send(row['sender'], row['recipient'], f"Spotlight alert: {row['product']}",
-                  f"{row['message']}\n\nThis is a local price monitor, not an order. Open Spotlight for details.")
-        except (OSError, smtplib.SMTPException, RuntimeError):
+            if table == 'alert_email_outbox':
+                subject, text = f"Spotlight alert: {row['product']}", row['message']
+            else:
+                with closing(cache.connect()) as db:
+                    subject, text = _paper_message(db, row['kind'], row['reference_id'])
+            _send(row['sender'], row['recipient'], subject, f'{text}\n\n{_portfolio_text()}')
+        except (OSError, smtplib.SMTPException, RuntimeError, ValueError):
             attempts = row['attempts'] + 1
             with closing(cache.connect()) as db, db:
-                db.execute('''UPDATE alert_email_outbox SET status=?, attempts=?, next_attempt=?, updated_at=?, last_error=?
+                db.execute(f'''UPDATE {table} SET status=?, attempts=?, next_attempt=?, updated_at=?, last_error=?
                     WHERE id=? AND status='pending' ''', ('failed' if attempts >= MAX_ATTEMPTS else 'pending', attempts,
                     now + min(60 * 2 ** (attempts - 1), 900), now, 'Delivery failed; check Gmail settings and network.', row['id']))
         else:
             with closing(cache.connect()) as db, db:
-                db.execute("UPDATE alert_email_outbox SET status='sent', attempts=attempts+1, updated_at=?, last_error=NULL WHERE id=? AND status='pending'", (now, row['id']))
+                db.execute(f"UPDATE {table} SET status='sent', attempts=attempts+1, updated_at=?, last_error=NULL WHERE id=? AND status='pending'", (now, row['id']))
 
 
 def start_worker():

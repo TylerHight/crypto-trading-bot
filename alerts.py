@@ -99,7 +99,9 @@ def hide_triggered(alert_id):
 def snapshot():
     with closing(cache.connect()) as db:
         db.row_factory = __import__('sqlite3').Row
-        rules = [dict(row) for row in db.execute('SELECT * FROM price_alerts WHERE hidden=0 ORDER BY id DESC LIMIT 200')]
+        rules = [dict(row) for row in db.execute('''SELECT a.*, (SELECT e.triggered_at FROM alert_events e
+            WHERE e.alert_id=a.id ORDER BY e.id DESC LIMIT 1) AS triggered_at
+            FROM price_alerts a WHERE a.hidden=0 ORDER BY a.id DESC LIMIT 200''')]
         events = [dict(row) for row in db.execute('SELECT e.*, a.hidden FROM alert_events e JOIN price_alerts a ON a.id=e.alert_id ORDER BY e.id DESC LIMIT 100')]
     return {'alerts': rules, 'events': events}
 

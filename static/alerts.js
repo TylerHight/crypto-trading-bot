@@ -113,7 +113,8 @@ function showEmailSettings(data) {
   emailDeliveries.replaceChildren();
   data.deliveries.forEach(item => {
     const label = {sent: 'Accepted by Gmail', pending: 'Pending or retrying', failed: 'Failed'}[item.status] || item.status;
-    emailDeliveries.append(alertNode('p', '', `${item.product} · ${label} · ${new Date(item.updated_at * 1000).toLocaleString()}${item.last_error ? ` · ${item.last_error}` : ''}`));
+    const kind = {alert: 'Alert', order: 'Paper order', fill: 'Paper fill'}[item.kind] || 'Notification';
+    emailDeliveries.append(alertNode('p', '', `${kind} · ${item.product} · ${label} · ${new Date(item.updated_at * 1000).toLocaleString()}${item.last_error ? ` · ${item.last_error}` : ''}`));
   });
 }
 
@@ -169,7 +170,7 @@ async function loadAlertHistory(append = false) {
       pair.type = 'button';
       pair.setAttribute('aria-label', `Show historical ${change.product} alert in price history`);
       const description = `${change.product} above ${change.threshold} for ${change.hold_minutes} min · ${confirmationLabels[change.confirmation] || change.confirmation}`;
-      pair.addEventListener('click', () => window.dispatchEvent(new CustomEvent('select-market', {detail: {product: change.product, alert: {product: change.product, threshold: change.threshold, message: description, historical: true, label: 'Historical alert'}}})));
+      pair.addEventListener('click', () => window.dispatchEvent(new CustomEvent('select-market', {detail: {product: change.product, alert: {product: change.product, threshold: change.threshold, message: description, historical: true, label: 'Historical alert', triggeredAt: change.status === 'triggered' ? change.triggered_at : null, holdMinutes: change.hold_minutes}}})));
       const title = alertNode('strong', '', '');
       title.append(pair, document.createTextNode(` above ${change.threshold} for ${change.hold_minutes} min`));
       row.append(title, alertNode('p', '', confirmationLabels[change.confirmation] || change.confirmation));
@@ -222,7 +223,7 @@ async function refreshAlerts() {
     latestAlertRules = data.alerts;
     latestAlertEvents = data.events;
     renderAlertRules();
-    window.dispatchEvent(new CustomEvent('alert-rules-refreshed', {detail: data.alerts.map(rule => ({id: rule.id, product: rule.product, threshold: rule.threshold, holdMinutes: rule.hold_minutes, confirmation: confirmationLabels[rule.confirmation] || rule.confirmation, status: rule.status}))}));
+    window.dispatchEvent(new CustomEvent('alert-rules-refreshed', {detail: data.alerts.map(rule => ({id: rule.id, product: rule.product, threshold: rule.threshold, holdMinutes: rule.hold_minutes, confirmation: confirmationLabels[rule.confirmation] || rule.confirmation, status: rule.status, triggeredAt: rule.status === 'triggered' ? rule.triggered_at : null}))}));
     const maxId = data.events.reduce((highest, event) => Math.max(highest, event.id), 0);
     if (alertCursor !== null && browserNotificationsEnabled && 'Notification' in window && Notification.permission === 'granted') {
       data.events.filter(event => event.id > alertCursor).reverse().forEach(event => {
@@ -250,7 +251,8 @@ function renderAlertRules() {
         const pair = alertNode('button', 'market-link alert-market', event.product);
         pair.type = 'button';
         pair.setAttribute('aria-label', `Show ${event.product} in price history`);
-        pair.addEventListener('click', () => window.dispatchEvent(new CustomEvent('select-market', {detail: {product: event.product, alert: {product: event.product, threshold: event.threshold, message: event.message, historical: true}}})));
+        const rule = latestAlertRules.find(item => item.id === event.alert_id);
+        pair.addEventListener('click', () => window.dispatchEvent(new CustomEvent('select-market', {detail: {product: event.product, alert: {product: event.product, threshold: event.threshold, message: event.message, historical: true, triggeredAt: event.triggered_at, holdMinutes: rule && rule.hold_minutes}}})));
         row.append(pair, document.createTextNode(` · ${event.message}`));
         alertEvents.append(row);
       });
@@ -261,7 +263,7 @@ function renderAlertRules() {
       const pair = alertNode('button', 'market-link alert-market', rule.product);
       pair.type = 'button';
       pair.setAttribute('aria-label', `Show ${rule.product} alert in price history`);
-      pair.addEventListener('click', () => window.dispatchEvent(new CustomEvent('select-market', {detail: {product: rule.product, alert: {id: rule.id, product: rule.product, threshold: rule.threshold, holdMinutes: rule.hold_minutes, confirmation: confirmationLabels[rule.confirmation] || rule.confirmation, status: rule.status}}})));
+      pair.addEventListener('click', () => window.dispatchEvent(new CustomEvent('select-market', {detail: {product: rule.product, alert: {id: rule.id, product: rule.product, threshold: rule.threshold, holdMinutes: rule.hold_minutes, confirmation: confirmationLabels[rule.confirmation] || rule.confirmation, status: rule.status, triggeredAt: rule.status === 'triggered' ? rule.triggered_at : null}}})));
       const heading = alertNode('strong', '', '');
       heading.append(pair, document.createTextNode(` above ${rule.threshold} for ${rule.hold_minutes} min`));
       text.append(heading, statusBadge(rule.status));

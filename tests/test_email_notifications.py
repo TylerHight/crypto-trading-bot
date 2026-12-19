@@ -2,6 +2,7 @@ import json
 import smtplib
 import tempfile
 import unittest
+from decimal import Decimal
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +10,7 @@ from unittest.mock import patch
 import alerts
 import cache
 import email_notifications as emailer
+import paper
 
 
 class EmailNotificationTests(unittest.TestCase):
@@ -16,7 +18,7 @@ class EmailNotificationTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.database = patch.object(cache, 'DB_PATH', Path(self.folder.name) / 'test.sqlite3')
         self.database.start()
-        self.pair = patch('alerts.kraken._pair', return_value=('BTC-USD', {'key': 'XXBTZUSD'}))
+        self.pair = patch('alerts.kraken._pair', return_value=('BTC-USD', {'key': 'XXBTZUSD', 'tick_size': '0.1', 'lot_decimals': 8, 'ordermin': '0.00006', 'costmin': '0.5'}))
         self.pair.start()
         self.keyring = patch('email_notifications.keyring.set_password')
         self.keyring.start()
@@ -80,6 +82,35 @@ class EmailNotificationTests(unittest.TestCase):
         client = smtp.return_value.__enter__.return_value
         client.login.assert_called_once_with('sender@gmail.com', 'secret')
         self.assertEqual(client.send_message.call_args.args[0]['To'], 'recipient@example.com')
+        self.assertIn('portfolio value', client.send_message.call_args.args[0].get_content().lower())
+
+    def test_order_and_each_fill_are_queued_with_portfolio(self):
+        emailer.save('sender@gmail.com', 'recipient@example.com', 'secret')
+        self.trigger()
+        with patch('paper.time.time', return_value=510):
+            paper.place('BTC-USD', '0.01', 'limit', '100', stop_loss='90', take_profit='110',
+                        strategy='test', rationale='test trade', alert_event_id=1, max_hold_minutes=30)
+        with patch('paper.time.time', return_value=521):
+            paper.evaluate('BTC-USD', 520, Decimal('100'), [('100', '1')], [('99', '1')])
+        with patch('paper.time.time', return_value=531):
+            paper.evaluate('BTC-USD', 530, Decimal('111'), [('112', '1')], [('111', '1')])
+        with patch('email_notifications._send') as send:
+            emailer.deliver_pending(now=540)
+        calls = send.call_args_list
+        self.assertEqual(len(calls), 4)
+        subjects = [call.args[2] for call in calls]
+        self.assertTrue(any('paper order' in s for s in subjects))
+        self.assertTrue(any('paper buy fill' in s for s in subjects))
+        self.assertTrue(any('paper sell fill' in s for s in subjects))
+        for call in calls:
+            self.assertIn('portfolio value', call.args[3].lower())
+        self.assertEqual({row['kind'] for row in emailer.status()['deliveries']}, {'alert', 'order', 'fill'})
+
+    def test_stale_position_reports_unavailable_portfolio(self):
+        with patch('paper.snapshot', return_value={'estimated_equity_usd': None, 'cash_usd': '5'}):
+            text = emailer._portfolio_text()
+        self.assertIn('unavailable', text)
+        self.assertIn('Cash: 5 USD', text)
 
 
 if __name__ == '__main__':

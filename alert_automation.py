@@ -71,7 +71,7 @@ def process_one():
               f"Research the current {job['product']} market and inspect the paper wallet. "
               "The user authorizes you to choose a fairly high-risk, evidence-based simulated buy "
               "and place one paper order for this alerted market. Choose the entry, size, maximum spend, "
-              "stop-loss and take-profit based on available funds, market conditions and Kraken rules. "
+              "stop-loss, take-profit and maximum holding time in minutes based on available funds, market conditions and Kraken rules. "
               "Use the paper tools, record your strategy and rationale, and explain the result and risks. "
               "If the data or wallet cannot support a valid order, explain why instead of inventing inputs.")
     try:
@@ -93,10 +93,10 @@ def process_one():
                 return {'error': 'This automatic workflow only permits research and a single paper buy.'}
             if not isinstance(args, dict) or args.get('product', '').upper() != job['product']:
                 return {'error': 'The paper order must use the alerted market.'}
-            if not args.get('stop_loss') or not args.get('take_profit') or not args.get('rationale'):
-                return {'error': 'Provide a stop-loss, take-profit and rationale for the paper order.'}
+            if not args.get('stop_loss') or not args.get('take_profit') or not args.get('rationale') or args.get('max_hold_minutes') is None:
+                return {'error': 'Provide a stop-loss, take-profit, maximum holding time and rationale for the paper order.'}
             try:
-                accepted = {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale'}
+                accepted = {'product', 'quantity', 'entry_type', 'entry_price', 'budget', 'stop_loss', 'take_profit', 'strategy', 'rationale', 'max_hold_minutes'}
                 if set(args) != accepted:
                     raise ValueError('Provide all paper order fields.')
                 return paper.place(**args, alert_event_id=job['event_id'])

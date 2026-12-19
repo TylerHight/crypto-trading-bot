@@ -1,6 +1,7 @@
 """Public Kraken market discovery; no account or trading access required."""
 import json
 import time
+from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
@@ -158,3 +159,31 @@ def history_data(product, window):
                 'candles': candles, 'source': 'Kraken', 'kraken_pair': pair['pair']}
         fetched = cache.put(key, data)
     return {**data, 'fetched_at': fetched, 'cached': bool(cached)}
+
+
+def history_around(product, window, timestamp):
+    product = validate_product(product)
+    if window not in WINDOWS or not isinstance(timestamp, (int, float)) or not 0 < timestamp <= time.time() + 60:
+        raise ValueError('Invalid historical chart request.')
+    duration, _, preferred = WINDOWS[window]
+    if time.time() - timestamp <= duration:
+        try:
+            history_data(product, window)
+        except (OSError, ValueError, KeyError):
+            pass
+    choices = [preferred] + [g for g in ('ONE_MINUTE', 'FIVE_MINUTE', 'ONE_HOUR') if g != preferred]
+    intervals = {'ONE_MINUTE': 60, 'FIVE_MINUTE': 300, 'ONE_HOUR': 3600}
+    with closing(cache.connect()) as db:
+        db.row_factory = __import__('sqlite3').Row
+        for granularity in choices:
+            interval = intervals[granularity]
+            radius = max(duration / 2, interval * 2)
+            start, end = timestamp - radius, timestamp + radius
+            rows = db.execute('''SELECT start,open,high,low,close,volume,fetched_at FROM kraken_candles
+                WHERE product_id=? AND granularity=? AND start>=? AND start<=? ORDER BY start LIMIT 800''',
+                (product, granularity, start, end)).fetchall()
+            if len(rows) >= 2 and any(row['start'] <= timestamp <= row['start'] + interval for row in rows):
+                return {'product_id': product, 'window': window, 'granularity': granularity,
+                        'candles': [dict(row) for row in rows], 'fetched_at': max(row['fetched_at'] for row in rows),
+                        'cached': True, 'historical': True}
+    raise ValueError('No saved price candles cover this alert time. Historical data may not have been collected.')

@@ -30,7 +30,7 @@ class AlertAutomationTests(unittest.TestCase):
         self.trigger()
         def chat(messages, model, tool_runner):
             args = {'product': 'BTC-USD', 'quantity': '0.01', 'entry_type': 'limit', 'entry_price': '100',
-                    'budget': None, 'stop_loss': '90', 'take_profit': '110', 'strategy': 'Breakout', 'rationale': 'Test'}
+                    'budget': None, 'stop_loss': '90', 'take_profit': '110', 'strategy': 'Breakout', 'rationale': 'Test', 'max_hold_minutes': 30}
             first = tool_runner('place_paper_order', args)
             second = tool_runner('place_paper_order', args)
             self.assertEqual(first['id'], second['id'])
@@ -72,7 +72,7 @@ class AlertAutomationTests(unittest.TestCase):
         self.trigger()
         def interrupted(messages, model, tool_runner):
             args = {'product': 'BTC-USD', 'quantity': '0.01', 'entry_type': 'limit', 'entry_price': '100',
-                    'budget': None, 'stop_loss': '90', 'take_profit': '110', 'strategy': None, 'rationale': 'Test'}
+                    'budget': None, 'stop_loss': '90', 'take_profit': '110', 'strategy': None, 'rationale': 'Test', 'max_hold_minutes': 30}
             tool_runner('place_paper_order', args)
             raise RuntimeError('Stream interrupted')
         with patch('assistant.chat', side_effect=interrupted), self.assertLogs(level='ERROR'):

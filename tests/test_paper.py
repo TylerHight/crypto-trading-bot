@@ -37,6 +37,9 @@ class PaperWalletTests(unittest.TestCase):
         self.sample('99', [('99', '.5'), ('100', '.5')], [('98', '1')], 120)
         wallet = paper.snapshot()
         self.assertEqual(wallet['fills'][0]['liquidity'], 'maker')
+        self.assertEqual(wallet['positions'][0]['entry_fill_at'], 121)
+        self.assertEqual(Decimal(wallet['positions'][0]['entry_fill_price']), Decimal('99.5'))
+        self.assertNotIn('exit_fill_at', wallet['positions'][0])
         self.assertEqual(Decimal(wallet['positions'][0]['cost_basis']), Decimal('99.90'))
         self.assertEqual(wallet['reserved_usd'], '0')
         self.sample('111', [('111', '1')], [('109', '1')], 130)
@@ -44,6 +47,9 @@ class PaperWalletTests(unittest.TestCase):
         wallet = paper.snapshot()
         self.assertEqual([fill['reason'] for fill in wallet['fills']], ['take_profit', 'limit'])
         self.assertEqual(wallet['positions'], [])
+        self.assertEqual(wallet['recent_orders'][0]['entry_fill_at'], 121)
+        self.assertEqual(wallet['recent_orders'][0]['exit_fill_at'], 131)
+        self.assertEqual(Decimal(wallet['recent_orders'][0]['exit_fill_price']), Decimal('109'))
         self.assertEqual(Decimal(wallet['realized_pnl_usd']), Decimal('8.22'))
         self.assertEqual(Decimal(wallet['fees_usd']), Decimal('1.28'))
 
@@ -64,6 +70,24 @@ class PaperWalletTests(unittest.TestCase):
         self.assertEqual(paper.snapshot()['positions'][0]['exit_reason'], 'stop_loss')
         self.sample('95', [('96', '1')], [('95', '1')], 130)
         self.assertEqual(paper.snapshot()['fills'][0]['reason'], 'stop_loss')
+
+    def test_time_exit_starts_at_fill_and_waits_for_market_after_expiry(self):
+        self.place(max_hold_minutes=2)
+        self.sample('101', [('101', '1')], [('100', '1')], 110)
+        self.assertIsNone(paper.snapshot()['orders'][0]['exit_at'])
+        self.sample('99', [('100', '1')], [('99', '1')], 120)
+        self.assertEqual(paper.snapshot()['positions'][0]['exit_at'], 241)
+        with patch('paper.time.time', return_value=242), patch('kraken.paper_market', side_effect=OSError('offline')):
+            paper.poll_once()
+        self.assertEqual(paper.snapshot()['positions'][0]['exit_reason'], 'time_exit')
+        self.sample('99', [('100', '1')], [('98', '1')], 250)
+        wallet = paper.snapshot()
+        self.assertEqual(wallet['positions'], [])
+        self.assertEqual(wallet['fills'][0]['reason'], 'time_exit')
+
+    def test_invalid_holding_period_is_rejected(self):
+        for value in (0, -1, True, '20', 525601):
+            self.assertIn('error', self.place(max_hold_minutes=value))
 
     def test_cancel_releases_cash_and_stale_sample_does_not_fill(self):
         order = self.place()
@@ -178,6 +202,22 @@ class PaperWalletTests(unittest.TestCase):
         closed = paper.snapshot(include_cash_history=True)['portfolio_history']['points'][-1]
         self.assertEqual(Decimal(closed['assets_usd']), Decimal('0'))
         self.assertEqual(Decimal(closed['total_usd']), Decimal('510.31'))
+
+    def test_idle_cash_samples_and_reconstructs_safe_gaps(self):
+        with patch('paper.time.time', return_value=100):
+            paper.poll_once()
+        with patch('paper.time.time', return_value=500):
+            paper.poll_once()
+            history = paper.snapshot(include_cash_history=True)['portfolio_history']
+        self.assertEqual(len(history['points']), 2)
+        self.assertTrue(history['points'][1]['cash_continuity'])
+        self.assertTrue(history['cash_continuity_to_now'])
+        with closing(cache.connect()) as db, db:
+            db.execute("INSERT INTO paper_cash_adjustments(amount,recorded_at,after_fill_id) VALUES ('-1',600,0),('1',601,0)")
+            db.execute("INSERT INTO paper_portfolio_values(recorded_at,cash_usd,assets_usd,total_usd) VALUES (1000,'10000','0','10000')")
+        with patch('paper.time.time', return_value=1000):
+            history = paper.snapshot(include_cash_history=True)['portfolio_history']
+        self.assertFalse(history['points'][-1]['cash_continuity'])
 
 
 if __name__ == '__main__':
